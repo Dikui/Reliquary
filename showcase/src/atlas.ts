@@ -207,7 +207,10 @@ export function createGlobePainter(context: CanvasRenderingContext2D) {
     glow.addColorStop(.43, "#2660e03c");
     glow.addColorStop(1, "#2660e000");
     context.fillStyle = glow;
-    context.fillRect(0, 0, width, height);
+    // The glow is transparent beyond 1.22 radii; filling only its box keeps large canvases cheap.
+    const reach = radius * 1.22;
+    const left = Math.max(0, x - reach), top = Math.max(0, y - reach);
+    context.fillRect(left, top, Math.min(width, x + reach) - left, Math.min(height, y + reach) - top);
 
     const water = context.createRadialGradient(x - radius * .33, y - radius * .39, 0, x, y, radius);
     water.addColorStop(0, "#153773");
@@ -636,7 +639,8 @@ function mountGlobeBridge(stage: HTMLElement, globe: ReturnType<typeof mountGlob
     canvas.hidden = false;
     canvas.style.opacity = String(dissolve * (1 - ease(.96, 1, progress)));
 
-    const pixelRatio = Math.min(devicePixelRatio, 2);
+    // A full-viewport canvas redrawn on every scroll frame; the docked globe renders the sharp copy.
+    const pixelRatio = Math.min(devicePixelRatio, 1.25);
     const pixelWidth = Math.round(width * pixelRatio), pixelHeight = Math.round(height * pixelRatio);
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
