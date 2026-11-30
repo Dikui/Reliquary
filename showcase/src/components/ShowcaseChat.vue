@@ -1,32 +1,26 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { presentChatAnswer, useShowcaseChat } from '../data/chat'
+import type { ShelfModel } from '../data/shelf'
 
-type Message = { role: 'user' | 'assistant'; text: string }
-const endpoint = '/api/v1/showcase/chat'
-const ready = ref(false)
+const props = defineProps<{ models: readonly ShelfModel[] }>()
+const emit = defineEmits<{ openModel: [id: string] }>()
+const { ready, question, turns, attempt, pending, inputError, checkStatus, send, retry, dispose } = useShowcaseChat()
+const visibleTurns = computed(() => turns.value.map(turn => ({
+  question: turn.question,
+  asOf: turn.asOf,
+  ...presentChatAnswer(turn, props.models),
+})))
 const open = ref(false)
-const pending = ref(false)
-const question = ref('')
-const history = ref<Message[]>([])
-const activeQuestion = ref('')
-const error = ref('')
 const transcript = ref<HTMLElement | null>(null)
 const input = ref<HTMLTextAreaElement | null>(null)
 const entry = ref<HTMLButtonElement | null>(null)
-const abort = new AbortController()
 
-onMounted(async () => {
-  try {
-    const response = await fetch(endpoint + '/status', { signal: abort.signal, cache: 'no-store' })
-    if (response.ok) ready.value = (await response.json()).ready === true
-  } catch {
-    // The shelf remains usable when the assistant is unavailable.
-  }
-})
-onBeforeUnmount(() => abort.abort())
+onMounted(checkStatus)
+onBeforeUnmount(dispose)
+watch(attempt, scrollToLatest, { flush: 'post' })
 
-async function scrollToLatest() {
-  await nextTick()
+function scrollToLatest() {
   if (transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight
 }
 
@@ -35,56 +29,13 @@ async function toggle() {
   await nextTick()
   if (open.value) {
     input.value?.focus()
-    await scrollToLatest()
+    scrollToLatest()
   } else entry.value?.focus()
 }
 
-function requestBody(text: string) {
-  // Keep recent context within the proxy's 16 KiB JSON body limit.
-  const context = history.value.slice(-20).map(message => {
-    const chars = [...message.text]
-    return message.role === 'assistant' && chars.length > 1000
-      ? { ...message, text: chars.slice(0, 1000).join('') + '…' } : message
-  })
-  let body = JSON.stringify({ history: context, question: text })
-  const encoder = new TextEncoder()
-  while (encoder.encode(body).length > 16 * 1024 && context.length) {
-    context.splice(0, 2)
-    body = JSON.stringify({ history: context, question: text })
-  }
-  return body
-}
-
-async function send() {
-  const text = question.value.trim()
-  if (!text || pending.value) return
-  if ([...text].length > 500) {
-    error.value = '问题最多 500 字。'
-    return
-  }
-  pending.value = true
-  activeQuestion.value = text
-  error.value = ''
-  question.value = ''
-  void scrollToLatest()
-
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, signal: abort.signal, body: requestBody(text),
-    })
-    const result = await response.json()
-    if (!response.ok || typeof result.answer !== 'string') {
-      error.value = typeof result.error === 'string' ? result.error : '展示助手暂时不可用。'
-      return
-    }
-    history.value.push({ role: 'user', text }, { role: 'assistant', text: result.answer })
-    activeQuestion.value = ''
-  } catch {
-    if (!abort.signal.aborted) error.value = '展示助手暂时不可用。'
-  } finally {
-    pending.value = false
-    void scrollToLatest()
-  }
+function openModel(id: string) {
+  open.value = false
+  emit('openModel', id)
 }
 </script>
 
@@ -96,13 +47,36 @@ async function send() {
         <button type="button" class="button" @click="toggle">关闭</button>
       </header>
       <div ref="transcript" class="chat-transcript" role="log" aria-live="polite" aria-label="对话记录">
-        <p v-for="(message, index) in history" :key="index" :class="['chat-message', message.role]">
-          <span class="chat-role">{{ message.role === 'user' ? '你' : '货架助手' }}</span>{{ message.text }}
-        </p>
-        <p v-if="activeQuestion" class="chat-message user"><span class="chat-role">你</span>{{ activeQuestion }}</p>
+        <template v-for="(turn, index) in visibleTurns" :key="index">
+          <p class="chat-message user"><span class="chat-role">你</span>{{ turn.question }}</p>
+          <div class="chat-message">
+            <span class="chat-role">货架助手</span>
+            <p class="chat-answer"><template v-for="(part, partIndex) in turn.parts" :key="partIndex">
+              <a v-if="part.modelId" href="#detail-title" @click.prevent="openModel(part.modelId)">{{ part.text }}</a>
+              <template v-else>{{ part.text }}</template>
+            </template></p>
+            <div v-if="turn.relatedModels.length" class="chat-related">
+              <span>相关型号</span>
+              <ul>
+                <li v-for="model in turn.relatedModels" :key="model.id">
+                  <a href="#detail-title" @click.prevent="openModel(model.id)">{{ model.name }}</a>
+                </li>
+              </ul>
+            </div>
+            <p class="chat-data-time">
+              <template v-if="turn.date">数据截至 <time :datetime="turn.asOf ?? undefined">{{ turn.date }}</time></template>
+              <template v-else>数据时间未提供</template>
+            </p>
+          </div>
+        </template>
+        <p v-if="attempt" class="chat-message user"><span class="chat-role">你</span>{{ attempt.question }}</p>
         <p v-if="pending" class="chat-status" role="status">正在查询货架…</p>
-        <p v-if="error" class="chat-status" role="alert">{{ error }}</p>
+        <div v-if="attempt?.status === 'failed'" class="chat-retry">
+          <p class="chat-status" role="alert">{{ attempt.message }}</p>
+          <button class="button" type="button" @click="retry">重试</button>
+        </div>
       </div>
+      <p v-if="inputError" class="chat-input-error" role="alert">{{ inputError }}</p>
       <form class="chat-form" @submit.prevent="send">
         <textarea ref="input" v-model="question" rows="2" aria-label="货架问题" placeholder="输入货架问题"></textarea>
         <button class="btn btn-primary" type="submit" :disabled="pending || !question.trim()">发送</button>
@@ -115,6 +89,14 @@ async function send() {
 
 <style scoped>
 .chat {
+  --bg: #f5f8fc;
+  --surface: #fff;
+  --line: #cdd8e5;
+  --ink: #172a43;
+  --muted: #4a5e76;
+  --accent: #1a57a4;
+  color: var(--ink);
+  color-scheme: light;
   position: fixed;
   z-index: 8;
   inset-inline-end: max(12px, env(safe-area-inset-right));
@@ -128,7 +110,7 @@ async function send() {
   border: 1px solid var(--line);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: 0 12px 40px #02091cab;
+  box-shadow: 0 12px 40px #02091c52;
   overflow: hidden;
 }
 .chat-heading, .chat-form {
@@ -154,11 +136,21 @@ async function send() {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--bg);
-  white-space: pre-wrap;
 }
-.chat-message.user { margin-inline-start: 20px; }
+.chat-message.user { margin-inline-start: 20px; background: #e9f2ff; }
+.chat-message.user, .chat-answer { white-space: pre-wrap; }
 .chat-role { display: block; color: var(--accent); font-size: 12px; }
-.chat-status { color: var(--muted); }
+.chat-message a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.chat-message a:hover { color: #123d75; }
+.chat-related { margin-top: 8px; font-size: 13px; }
+.chat-related ul { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; padding: 0; margin: 2px 0 0; }
+.chat-related li { min-width: 0; max-width: 100%; }
+.chat-data-time { margin-top: 8px; font-size: 12px; }
+.chat-status, .chat-data-time, .chat-related { color: var(--muted); }
+.chat-retry { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.chat .button { background: var(--surface); border-color: var(--line); color: var(--ink); }
+.chat .button:hover:not(:disabled) { background: var(--bg); border-color: var(--accent); }
+.chat-input-error { padding: 0 12px 6px; color: #9a291d; }
 .chat-form { border-top: 1px solid var(--line); }
 .chat-form textarea {
   flex: 1;
@@ -172,6 +164,7 @@ async function send() {
   font: inherit;
   font-size: 16px;
 }
-.chat-form .btn, .chat-entry { min-height: 42px; padding-inline: 14px; white-space: nowrap; }
+.chat .btn-primary { min-height: 42px; padding-inline: 14px; border-radius: 8px; color: white; background: var(--accent); }
+.chat .btn-primary:hover:not(:disabled) { background: #123d75; }
 .chat-form .btn:disabled { opacity: .55; cursor: default; }
 </style>

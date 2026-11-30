@@ -91,6 +91,11 @@ async function openDetail(row: ShelfRow, market = '') {
   document.getElementById('detail-title')?.focus({ preventScroll: true })
 }
 
+function openModelDetail(id: string) {
+  const row = rows.value.find((entry) => entry.model.id === id)
+  if (row) void openDetail(row)
+}
+
 function toggleCompare(row: ShelfRow) {
   const selected = compared.value.some((entry) => entry.model.id === row.model.id)
   if (selected) {
@@ -193,6 +198,6 @@ onBeforeUnmount(() => {
       <span>BESS 储能产品中心</span>
       <span v-if="date">数据截至 <time :datetime="snapshot?.as_of">{{ date }}</time></span>
     </footer>
-    <ShowcaseChat />
+    <ShowcaseChat :models="snapshot?.models ?? []" @open-model="openModelDetail" />
   </div>
 </template>
