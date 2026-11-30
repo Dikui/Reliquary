@@ -11,9 +11,9 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import type { AuthInteraction, CredentialStore, OAuthCredential } from '@earendil-works/pi-ai';
-import type { Config } from './config.js';
+import type { Config, ModelConfig } from './config.js';
 import { QueryError, redactValue } from './output.js';
-import { QueryTools } from './tools.js';
+import type { QueryTools } from './tools.js';
 
 const CONTEXT_TYPE = 'reliquary_query_context';
 const RUN_TYPE = 'reliquary_feishu_run';
@@ -73,13 +73,11 @@ function codexCredentialStore(path: string): CredentialStore {
   };
 }
 
-function safeMessage(message: AssistantMessage, redact: (text: string) => string, authenticationError?: string): AssistantMessage {
+function safeMessage(message: AssistantMessage, redact: (text: string) => string): AssistantMessage {
   const safe = redactValue(message, redact);
   delete safe.diagnostics;
   if (safe.errorMessage) {
-    safe.errorMessage = authenticationError && /needs_login|authentication_error|invalid_api_key|\b(?:401|403)\b/i.test(safe.errorMessage)
-      ? authenticationError
-      : /needs_login/.test(safe.errorMessage)
+    safe.errorMessage = /needs_login/.test(safe.errorMessage)
       ? '请重新完成 Pi 的 ChatGPT 登录后重试'
       : /subscription_paused|subscription_sharing_usage/.test(safe.errorMessage)
       ? 'ChatGPT 订阅调用已暂停，请检查订阅用量后重试'
@@ -88,11 +86,11 @@ function safeMessage(message: AssistantMessage, redact: (text: string) => string
   return safe;
 }
 
-function safeStreamEvent(event: AssistantMessageEvent, redact: (text: string) => string, authenticationError?: string): AssistantMessageEvent {
+function safeStreamEvent(event: AssistantMessageEvent, redact: (text: string) => string): AssistantMessageEvent {
   const safe = redactValue(event, redact);
-  if ('partial' in safe) safe.partial = safeMessage(safe.partial, redact, authenticationError);
-  if (safe.type === 'done') safe.message = safeMessage(safe.message, redact, authenticationError);
-  if (safe.type === 'error') safe.error = safeMessage(safe.error, redact, authenticationError);
+  if ('partial' in safe) safe.partial = safeMessage(safe.partial, redact);
+  if (safe.type === 'done') safe.message = safeMessage(safe.message, redact);
+  if (safe.type === 'error') safe.error = safeMessage(safe.error, redact);
   return safe;
 }
 
@@ -112,12 +110,12 @@ export async function loginCodex(dataDir: string, interaction: AuthInteraction) 
   } finally { await runtime.settleCredentialWrites(); }
 }
 
-function modelCatalogPath(config: Config) {
+function modelCatalogPath(config: ModelConfig) {
   // Installation checks use temporary sessions with the installed authorization and catalog.
   return join(dirname(config.authFile), 'model-catalog.json');
 }
 
-async function readModelCatalog(config: Config) {
+async function readModelCatalog(config: ModelConfig) {
   const modelsStore = new InMemoryModelsStore();
   if (config.modelAPI === 'openai-codex-responses') {
     const cached: ModelsStoreEntry | undefined = await readFile(modelCatalogPath(config), 'utf8')
@@ -127,7 +125,7 @@ async function readModelCatalog(config: Config) {
   return modelsStore;
 }
 
-function createModelRuntime(config: Config, modelsStore: InMemoryModelsStore) {
+function createModelRuntime(config: ModelConfig, modelsStore: InMemoryModelsStore) {
   return ModelRuntime.create({
     credentials: config.codexAuthFile ? codexCredentialStore(config.codexAuthFile)
       : config.modelAPI === 'openai-codex-responses' ? undefined : new InMemoryCredentialStore(),
@@ -159,14 +157,15 @@ export async function refreshModelCatalog(config: Config, shutdown: AbortSignal)
   }
 }
 
-export async function modelRuntime(config: Config, queries: QueryTools,
-  options: { redactContext?: boolean; authenticationError?: string } = {}) {
+export async function modelRuntime(config: ModelConfig, secrets: {
+  redact: (text: string) => string; protectSecrets: (...values: string[]) => void;
+}) {
   const subscription = config.modelAPI === 'openai-codex-responses';
   const authPath = config.authFile;
-  const { redact } = queries;
+  const { redact } = secrets;
   if (config.codexAuthFile) {
     const credential = await readCodexCredential(config.codexAuthFile);
-    queries.protectSecrets(credential.access);
+    secrets.protectSecrets(credential.access);
   }
   const runtime = await createModelRuntime(config, await readModelCatalog(config));
   if (subscription) await runtime.refresh({ providers: [CODEX_PROVIDER], allowNetwork: false });
@@ -194,16 +193,15 @@ export async function modelRuntime(config: Config, queries: QueryTools,
     void (async () => {
       try {
         const auth = await runtime.getAuth(args[0], { signal: args[2]?.signal });
-        queries.protectSecrets(auth?.auth.apiKey ?? '');
+        secrets.protectSecrets(auth?.auth.apiKey ?? '');
         if (subscription && !config.codexAuthFile) {
           const credential = readStoredCredential(provider, authPath);
-          if (credential?.type === 'oauth') queries.protectSecrets(credential.access, credential.refresh);
+          if (credential?.type === 'oauth') secrets.protectSecrets(credential.access, credential.refresh);
         }
-        const context = options.redactContext ? redactValue(args[1], redact) : args[1];
-        const source = originalStream(args[0], context, { ...args[2], transport: 'sse' });
-        for await (const event of source) output.push(safeStreamEvent(event, redact, options.authenticationError));
+        const source = originalStream(args[0], args[1], { ...args[2], transport: 'sse' });
+        for await (const event of source) output.push(safeStreamEvent(event, redact));
         const result = await source.result();
-        output.end(safeMessage(result, redact, options.authenticationError));
+        output.end(safeMessage(result, redact));
       } catch {
         const model = args[0];
         const error: AssistantMessage = {

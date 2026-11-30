@@ -2,10 +2,11 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { readStoredCredential } from '@earendil-works/pi-coding-agent';
-import { loadConfig, loadDataDir } from '../chat/config.js';
-import { QueryError, record } from '../chat/output.js';
+import { loadModelConfig, loadDataDir } from '../chat/config.js';
+import { createRedactor, QueryError, record } from '../chat/output.js';
 import { modelRuntime } from '../chat/pi.js';
-import { mcpFailure, modelAuthError, openSession, openShelf, type Turn } from './agent.js';
+import { modelAuthError, openSession, type Turn } from './agent.js';
+import { showcaseQueries, showcaseUnavailable } from './queries.js';
 
 const maxBody = 16 * 1024;
 const invalidRequest = () => new QueryError('invalid_request', '请输入 1 至 500 字的问题，历史最多包含 10 轮问答。');
@@ -71,30 +72,15 @@ function loadShowcaseConfig(env: NodeJS.ProcessEnv) {
   const modelSource = env.MODEL_SOURCE?.trim() || 'chatgpt';
   const dataDir = env.AGENT_DATA_DIR?.trim() || '/data';
   if (env.CODEX_AUTH_FILE?.trim() || modelSource === 'api' && env.MODEL_API?.trim() === 'openai-codex-responses') throw noModel();
-  if (!env.RELIQUARY_API_KEY?.trim()) {
-    const modelConfigured = modelSource === 'chatgpt'
-      ? readStoredCredential('openai-codex', join(dataDir, 'auth.json'))?.type === 'oauth'
-      : Boolean(env.MODEL_API_KEY?.trim());
-    if (!modelConfigured) throw noModel();
-    throw new QueryError('reliquary_auth', 'Reliquary API 密钥未配置，请联系管理员。');
-  }
-  // The library ID is resolved through MCP before QueryTools is initialized.
-  const config = loadConfig({ ...env, MODEL_SOURCE: modelSource, CODEX_AUTH_FILE: undefined, RELIQUARY_LIBRARY_IDS: 'pending',
-    RELIQUARY_API_URL: env.RELIQUARY_API_URL?.trim() || 'http://app:8080/mcp',
-    AGENT_DATA_DIR: dataDir, AGENT_TIMEOUT_MS: env.AGENT_TIMEOUT_MS || '60000' });
-  if (new URL(config.apiURL).pathname === '/') config.apiURL += '/mcp';
-  return config;
+  return loadModelConfig({ ...env, MODEL_SOURCE: modelSource, AGENT_DATA_DIR: dataDir,
+    AGENT_TIMEOUT_MS: env.AGENT_TIMEOUT_MS || '60000' });
 }
 
 export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: Logger = logJson) {
   let config: ReturnType<typeof loadShowcaseConfig> | undefined;
-  let configProblem = noModel();
-  try { config = loadShowcaseConfig(env); }
-  catch (error) {
-    if (error instanceof QueryError && error.message === 'Invalid endpoint: RELIQUARY_API_URL') configProblem = mcpFailure(error);
-    if (error instanceof QueryError && error.code === 'reliquary_auth') configProblem = error;
-  }
-  const selector = env.RELIQUARY_SHOWCASE_LIBRARY?.trim() || '';
+  try { config = loadShowcaseConfig(env); } catch {}
+  let queries: ReturnType<typeof showcaseQueries> | undefined;
+  try { queries = showcaseQueries(env.SHOWCASE_API_URL?.trim() || 'http://showcase'); } catch {}
   const setupId = env.SHOWCASE_AGENT_SETUP_ID;
 
   async function checkVerification() {
@@ -106,37 +92,45 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
   }
 
   async function withSession<T>(
-    signal: AbortSignal, run: (session: Awaited<ReturnType<typeof openSession>>) => T | Promise<T>, history?: Turn['history'],
+    signal: AbortSignal,
+    run: (session: Awaited<ReturnType<typeof openSession>>, queries: ReturnType<typeof showcaseQueries>) => T | Promise<T>,
+    history?: Turn['history'],
   ): Promise<T> {
-    if (!config) throw configProblem;
-    const shelf = await openShelf(config, selector, signal).catch(error => {
-      if (error instanceof QueryError && ['library_not_found', 'library_ambiguous', 'missing_tool', 'tool_contract_changed'].includes(error.code)) throw error;
-      throw mcpFailure(error);
-    });
-    try {
-      signal.throwIfAborted();
-      const runtime = await modelRuntime(config, shelf.queries, { redactContext: true, authenticationError: modelAuthError })
-        .catch(() => { throw noModel(); });
-      try {
-        const session = await openSession(config, shelf, runtime, signal, history);
-        try { return await run(session); }
-        finally { session.dispose(); }
-      } finally {
-        await runtime.settleCredentialWrites();
+    if (!config) throw noModel();
+    if (!queries) throw showcaseUnavailable();
+    signal.throwIfAborted();
+    const secrets: string[] = [];
+    const protectSecrets = (...values: string[]) => {
+      for (const value of values.filter(Boolean)) {
+        for (const secret of [value, JSON.stringify(value).slice(1, -1)]) {
+          if (!secrets.includes(secret)) secrets.push(secret);
+        }
       }
+    };
+    protectSecrets(config.modelKey);
+    if (config.modelAPI === 'openai-codex-responses') {
+      const credential = readStoredCredential('openai-codex', config.authFile);
+      if (credential?.type === 'oauth') protectSecrets(credential.access, credential.refresh);
+    }
+    const redact = createRedactor(secrets);
+    const redactSecrets = (text: string) => {
+      for (const secret of [...secrets].sort((a, b) => b.length - a.length)) text = text.split(secret).join('[已隐藏]');
+      return text;
+    };
+    const runtime = await modelRuntime(config, { redact, protectSecrets }).catch(() => { throw noModel(); });
+    try {
+      const session = await openSession(config, queries, runtime, redact, redactSecrets, signal, history);
+      try { return await run(session, queries); }
+      finally { session.dispose(); }
     } finally {
-      await shelf.queries.close().catch(() => {});
+      await runtime.settleCredentialWrites();
     }
   }
 
   try {
-    await checkVerification();
-    await withSession(new AbortController().signal, () => {});
-  }
-  catch (error) {
-    if (!(error instanceof QueryError) || ![
-      'setup_pending', 'model_unconfigured', 'reliquary_unavailable', 'reliquary_auth', 'library_not_found', 'library_ambiguous',
-    ].includes(error.code)) throw error;
+    await withSession(AbortSignal.timeout(5_000), () => {});
+  } catch (error) {
+    if (!(error instanceof QueryError) || !['model_unconfigured', 'showcase_unavailable'].includes(error.code)) throw error;
   }
 
   return {
@@ -166,7 +160,7 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
         deadline = AbortSignal.timeout(statusRequest ? 5_000 : config?.timeoutMs ?? 60_000);
         const signal = AbortSignal.any([deadline, request.signal]);
         if (statusRequest) {
-          await bounded(withSession(signal, () => {}), signal);
+          await bounded(withSession(signal, (_session, queries) => queries.overview(signal)), signal);
           return json({ ready: true });
         }
         const turn = await bounded(readTurn(request), signal);
@@ -174,7 +168,7 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
         return json(await bounded(answer, signal));
       } catch (error) {
         const problem = deadline?.aborted
-          ? statusRequest ? mcpFailure(error) : new QueryError('timeout', '回答超时，请缩小问题范围后再试。')
+          ? statusRequest ? showcaseUnavailable() : new QueryError('timeout', '回答超时，请缩小问题范围后再试。')
           : error instanceof QueryError ? error
           : error instanceof Error && /Authentication failed|No API key/i.test(error.message)
             ? new QueryError('model_auth', modelAuthError) : down();

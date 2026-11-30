@@ -1,21 +1,27 @@
-// 任务单 02：真实 MCP 响应形状，故意夹带展示页以外的数据。
-export const demoLibrary = { id: 'shelf-id', directory: 'public-shelf', name: '展示库', shelf_enabled: true,
-  shelf_config: { regions: [{ key: 'eu', name: '欧洲', aliases: ['内部区域别名'] }], parsers: [] as { authorization: string }[] } };
-export const modelNode = { id: 'model-a', canonical_name: '型号 A', kind: 'model', library_id: 'shelf-id' };
-export const partNode = { id: 'part-x', canonical_name: '隐藏部件', kind: 'part', library_id: 'shelf-id' };
+// 任务单 07：展示查询接口的合成快照。
 export const asOf = '2026-11-30T12:00:00Z';
-export const conditions = [{ module_type: 'battery', part_ids: ['part-x'] }];
-export const sale = { region: 'eu', status: 'GA', planned_eom: false, raw: '原写法 library-secret', notes: '说明 model-secret', conditions };
-export const certificate = { standard_name: 'IEC 62619', status: 'obtained', region_name: '欧洲', origin: 'component',
-  certification: { owner_id: 'hidden-owner', progress: 'hidden-progress', cloud_url: 'https://hidden.example/file' } };
-export const detail = { entity: { ...modelNode, description: 'hidden-description' }, as_of: asOf, recorded: true,
-  facts: [{ field: 'belongs_to', value: { object_id: 'product-a' }, evidence: { operation_log_id: 'hidden-log' } }],
-  shelf: { current_stage: '量产', stage_owner_id: 'hidden-owner', sale_statuses: [sale], certifications: [certificate],
-    checklist: [{ requirement: { canonical_name: '规格书' }, status: 'missing', status_label: '缺', gap: true, has_file: false,
-      document: { cloud_url: 'https://hidden.example/file' }, owner_id: 'hidden-owner', conditions }],
-    composition: [{ parts: [partNode] }], parameters: { energy: 100 }, other_documents: [] } };
-export const summary = { as_of: asOf, total: 3, truncated: true, items: [{ entity: modelNode, current_stage: '量产',
-  facts: [{ field: 'sale_statuses', value: sale, conditions, evidence: { recorded_at: 'hidden-recorded-at', snapshot_id: 'hidden-snapshot' } },
-    { field: 'certification', value: certificate, origin: 'component', region_name: '欧洲' },
-    { field: 'energy', value: 100 }] }, { entity: partNode }] };
-
+const productLine = { id: 'line-a', name: '示例产品线' };
+export const overview = {
+  library: { id: 'shelf-a', name: '展示库' }, as_of: asOf,
+  regions: [{ key: 'eu', name: '欧洲' }],
+  product_lines: [{ ...productLine, model_count: 3 }], model_total: 3,
+};
+export const found = {
+  as_of: asOf, items: [
+    { id: 'model-a', name: '型号 A', kind: 'model' },
+    { ...productLine, kind: 'product_line' },
+  ], truncated: true,
+};
+const model = {
+  id: 'model-b', name: '型号 B', product_name: '示例产品', platform: '示例平台', product_line: productLine,
+  current_stage: '量产', sale_statuses: [{ region: 'eu', region_name: '欧洲', status: 'GA', planned_eom: false,
+    raw: '原写法', notes: '销售备注', conditional: true }],
+  certifications: [{ standard_name: 'IEC 62619', region_name: '欧洲', status: 'obtained', origin: 'component' }],
+};
+export const queried = { as_of: asOf, total: 3, truncated: true, models: [{ ...model, checklist_gap_count: 1 }] };
+export const detail = {
+  as_of: asOf, model: {
+    ...model, id: 'model-c', name: '型号 C',
+    checklist: [{ name: '规格书', status: 'missing', status_label: '缺', gap: true, has_file: false }],
+  },
+};
