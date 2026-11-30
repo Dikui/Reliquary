@@ -85,13 +85,11 @@ func (s *EntityService) shelfFind(ctx context.Context, libraryID string, input t
 	if err != nil {
 		return nil, err
 	}
-	name := normalizeEntityName(input.Query)
-	if name == "" || len([]rune(name)) > 512 {
-		return nil, apperrors.NewBadRequestError("q requires 1-512 characters")
+	query := s.db.WithContext(ctx).Model(&types.Entity{}).Where("entities.library_id=? AND entities.space_id=? AND entities.archived_at IS NULL AND entities.merged_into_id=''", library.ID, library.SpaceID)
+	query, err = shelfFindMatches(query, input.Query)
+	if err != nil {
+		return nil, err
 	}
-	pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(name) + "%"
-	query := s.db.WithContext(ctx).Model(&types.Entity{}).Where("entities.library_id=? AND entities.space_id=? AND entities.archived_at IS NULL AND entities.merged_into_id=''", library.ID, library.SpaceID).
-		Where(`(entities.normalized_name LIKE ? OR lower(entities.code) LIKE ? OR EXISTS (SELECT 1 FROM entity_aliases a WHERE a.space_id=entities.space_id AND a.library_id=entities.library_id AND a.entity_id=entities.id AND a.normalized_alias LIKE ?))`, pattern, pattern, pattern)
 	result := &types.ShelfFindResult{Items: []types.Entity{}}
 	if err := query.Count(&result.Total).Error; err != nil {
 		return nil, err
@@ -109,4 +107,13 @@ func (s *EntityService) shelfFind(ctx context.Context, libraryID string, input t
 	}
 	result.Truncated = int64(len(result.Items)) < result.Total
 	return result, nil
+}
+
+func shelfFindMatches(query *gorm.DB, search string) (*gorm.DB, error) {
+	name := normalizeEntityName(search)
+	if name == "" || len([]rune(name)) > 512 {
+		return nil, apperrors.NewBadRequestError("q requires 1-512 characters")
+	}
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(name) + "%"
+	return query.Where(`(entities.normalized_name LIKE ? OR lower(entities.code) LIKE ? OR EXISTS (SELECT 1 FROM entity_aliases a WHERE a.space_id=entities.space_id AND a.library_id=entities.library_id AND a.entity_id=entities.id AND a.normalized_alias LIKE ?))`, pattern, pattern, pattern), nil
 }

@@ -189,7 +189,13 @@ func NewRouter(params RouterParams) *gin.Engine {
 		v1.GET("/search/options", params.SearchHandler.Options)
 		RegisterEntityRoutes(v1, params.EntityHandler)
 		if params.EntityHandler != nil {
-			v1.GET("/showcase/shelf", params.EntityHandler.ShowcaseShelf(config.ShowcaseLibrary()))
+			showcase := v1.Group("/showcase")
+			selector := config.ShowcaseLibrary()
+			showcase.GET("/shelf", params.EntityHandler.ShowcaseShelf(selector))
+			showcase.GET("/overview", params.EntityHandler.ShowcaseOverview(selector))
+			showcase.GET("/find", params.EntityHandler.ShowcaseFind(selector))
+			showcase.POST("/query", params.EntityHandler.ShowcaseQuery(selector))
+			showcase.GET("/models/:id", params.EntityHandler.ShowcaseModel(selector))
 		}
 		RegisterEmbeddingRebuildRoutes(v1, params.EmbeddingRebuildHandler)
 		if params.TopicHandler != nil {
