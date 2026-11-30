@@ -17,9 +17,17 @@ var (
 
 // ShowcaseShelf reads every model and its hierarchy in one read-only snapshot.
 func (s *EntityService) ShowcaseShelf(ctx context.Context, selector string) (*types.ShowcaseShelf, error) {
-	ctx = context.WithValue(ctx, shelfChecklistCacheKey{}, &shelfChecklistCache{})
 	var result *types.ShowcaseShelf
-	err := s.readShelfSnapshot(ctx, func(reader *EntityService) error {
+	err := s.readShowcaseShelf(ctx, selector, func(_ *EntityService, shelf *types.ShowcaseShelf) error {
+		result = shelf
+		return nil
+	})
+	return result, err
+}
+
+func (s *EntityService) readShowcaseShelf(ctx context.Context, selector string, read func(*EntityService, *types.ShowcaseShelf) error) error {
+	ctx = context.WithValue(ctx, shelfChecklistCacheKey{}, &shelfChecklistCache{})
+	return s.readShelfSnapshot(ctx, func(reader *EntityService) error {
 		library, err := reader.showcaseLibrary(ctx, selector)
 		if err != nil {
 			return err
@@ -33,7 +41,7 @@ func (s *EntityService) ShowcaseShelf(ctx context.Context, selector string) (*ty
 		if err != nil {
 			return err
 		}
-		result = &types.ShowcaseShelf{
+		result := &types.ShowcaseShelf{
 			Library:      types.ShowcaseNamedEntity{ID: library.ID, Name: library.Name},
 			AsOf:         at,
 			Regions:      make([]types.ShowcaseRegion, 0, len(library.ShelfConfig.Regions)),
@@ -54,9 +62,8 @@ func (s *EntityService) ShowcaseShelf(ctx context.Context, selector string) (*ty
 		for _, row := range rows {
 			result.Models = append(result.Models, showcaseModel(row, data.ancestors(row.Entity.ID), library.ShelfConfig))
 		}
-		return nil
+		return read(reader, result)
 	})
-	return result, err
 }
 
 func (s *EntityService) showcaseLibrary(ctx context.Context, selector string) (*types.Library, error) {
