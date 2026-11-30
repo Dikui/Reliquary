@@ -9,6 +9,14 @@ export const TOOL_NAMES = [
   'list_libraries', 'reliquary_guide', 'search', 'get_entry', 'list_entities', 'get_entity',
   'graph_search', 'shelf_find', 'shelf_get', 'shelf_query', 'shelf_guide',
 ] as const;
+
+export type QueryToolsOptions = {
+  readonly toolNames: readonly string[];
+  // Preload the workflow guide and register the read-only tools it references.
+  readonly loadGuide: boolean;
+};
+const DEFAULT_QUERY_TOOLS_OPTIONS: QueryToolsOptions = { toolNames: TOOL_NAMES, loadGuide: true };
+
 const REQUIRED_PARAMETERS: Record<string, string[]> = {
   search: ['query', 'libraries'], get_entry: ['id'], list_entities: ['library_id'], get_entity: ['id'],
   graph_search: ['libraries'], shelf_find: ['library_id', 'q'], shelf_get: ['library_id', 'node_id'],
@@ -60,7 +68,8 @@ export class QueryTools {
   private shelfSchema?: TSchema;
   private ingestSchema?: TSchema;
 
-  constructor(private config: Config, private client: McpClient) {
+  constructor(private config: Config, private client: McpClient,
+    private readonly options: QueryToolsOptions = DEFAULT_QUERY_TOOLS_OPTIONS) {
     this.secrets = [config.apiKey, config.modelKey];
     this.redact = createRedactor(this.secrets);
     this.projector = new OutputProjector(config.libraries, this.redact);
@@ -82,23 +91,15 @@ export class QueryTools {
     if (shelf) this.shelfSchema = this.schema('shelf_submit', shelf);
     const ingest = available.find(tool => tool.name === 'ingest');
     if (ingest) this.ingestSchema = this.schema('ingest', ingest);
-    for (const name of TOOL_NAMES) {
+    const selected = new Set(this.options.toolNames);
+    const required = new Set(selected);
+    if (this.options.loadGuide) required.add('reliquary_guide');
+    for (const name of required) {
       if (!available.some(tool => tool.name === name)) throw new QueryError('missing_tool', `Reliquary 缺少必需工具 ${name}`);
     }
-    const guide = await this.client.callTool('reliquary_guide', {}, { timeoutMs: this.config.timeoutMs });
-    if (guide.isError) throw new QueryError('missing_guide', '无法读取 Reliquary 指南目录');
-    this.guideCatalog = this.redact(guide.content.filter(block => block.type === 'text').map(block => block.text).join('\n'));
-    this.workflows = [...this.guideCatalog.matchAll(/^- ([\w-]+):/gm)].map(match => match[1]);
-    if (!this.workflows.length) throw new QueryError('missing_guide', '业务指南目录为空');
-    const workflowText: string[] = [];
-    for (const workflow of this.workflows) {
-      const result = await this.client.callTool('reliquary_guide', { workflow }, { timeoutMs: this.config.timeoutMs });
-      if (result.isError) throw new QueryError('missing_guide', `无法读取流程 ${workflow}`);
-      workflowText.push(...result.content.filter(block => block.type === 'text').map(block => block.text));
-    }
-    const referenced = new Set(workflowText.join('\n').match(/`([a-z][a-z_]+)`/g)?.map(value => value.slice(1, -1)));
+    const referenced = this.options.loadGuide ? await this.loadWorkflowGuide() : new Set<string>();
     this.definitions.length = 0;
-    for (const remote of available.filter(tool => TOOL_NAMES.includes(tool.name as typeof TOOL_NAMES[number]) ||
+    for (const remote of available.filter(tool => selected.has(tool.name) ||
       tool.annotations?.readOnlyHint && referenced.has(tool.name))) {
       const name = remote.name;
       const schema = this.schema(name, remote);
@@ -111,12 +112,29 @@ export class QueryTools {
         },
       });
     }
-    const libraries = await this.call('list_libraries', {});
-    if (!libraries.ok) throw new QueryError(libraries.error.code, libraries.error.message);
+    if (this.schemas.has('list_libraries')) {
+      const libraries = await this.call('list_libraries', {});
+      if (!libraries.ok) throw new QueryError(libraries.error.code, libraries.error.message);
+    }
+  }
+
+  private async loadWorkflowGuide(): Promise<Set<string>> {
+    const guide = await this.client.callTool('reliquary_guide', {}, { timeoutMs: this.config.timeoutMs });
+    if (guide.isError) throw new QueryError('missing_guide', '无法读取 Reliquary 指南目录');
+    this.guideCatalog = this.redact(guide.content.filter(block => block.type === 'text').map(block => block.text).join('\n'));
+    this.workflows = [...this.guideCatalog.matchAll(/^- ([\w-]+):/gm)].map(match => match[1]);
+    if (!this.workflows.length) throw new QueryError('missing_guide', '业务指南目录为空');
+    const workflowText: string[] = [];
+    for (const workflow of this.workflows) {
+      const result = await this.client.callTool('reliquary_guide', { workflow }, { timeoutMs: this.config.timeoutMs });
+      if (result.isError) throw new QueryError('missing_guide', `无法读取流程 ${workflow}`);
+      workflowText.push(...result.content.filter(block => block.type === 'text').map(block => block.text));
+    }
+    return new Set(workflowText.join('\n').match(/`([a-z][a-z_]+)`/g)?.map(value => value.slice(1, -1)));
   }
 
   private schema(name: string, remote: Tool): TSchema {
-    if (name === 'reliquary_guide') {
+    if (name === 'reliquary_guide' && this.workflows.length) {
       return Type.Object({ workflow: Type.Optional(Type.Union(this.workflows.map(name => Type.Literal(name)))) }, { additionalProperties: false });
     }
     const schema = record(closeSchema(remote.inputSchema));
@@ -144,12 +162,12 @@ export class QueryTools {
       }
       signal?.throwIfAborted();
       if (name === 'reliquary_guide') {
-        if (!args.workflow) return { ok: true, data: { content: this.guideCatalog }, warnings: [] };
+        if (!args.workflow && this.guideCatalog) return { ok: true, data: { content: this.guideCatalog }, warnings: [] };
         const result = await this.client.callTool(name, args, { signal, timeoutMs: this.config.timeoutMs });
         if (result.isError) throw new QueryError('guide_unavailable', '业务指南读取失败');
         const content = this.redact(result.content.filter(block => block.type === 'text').map(block => block.text).join('\n'));
         if (!content.trim()) throw new QueryError('guide_unavailable', '业务指南为空');
-        return { ok: true, data: { workflow: String(args.workflow), content }, warnings: [] };
+        return { ok: true, data: args.workflow ? { workflow: String(args.workflow), content } : { content }, warnings: [] };
       }
       let raw = toolData(await this.client.callTool(name, args, { signal, timeoutMs: this.config.timeoutMs }));
       if (name === 'list_libraries') {
@@ -311,7 +329,7 @@ export class QueryTools {
   }
 }
 
-export async function connectQueryTools(config: Config): Promise<QueryTools> {
+export async function connectQueryTools(config: Config, options: QueryToolsOptions = DEFAULT_QUERY_TOOLS_OPTIONS): Promise<QueryTools> {
   const url = `${config.apiURL}/mcp`;
   const client = new McpClient({ name: 'reliquary-query-demo', version: '1', requestTimeoutMs: config.timeoutMs });
   const transport = new StreamableHttpTransport({
@@ -339,7 +357,7 @@ export async function connectQueryTools(config: Config): Promise<QueryTools> {
   });
   try {
     await client.connect(transport);
-    const tools = new QueryTools(config, client);
+    const tools = new QueryTools(config, client, options);
     await tools.initialize();
     return tools;
   } catch (error) {
