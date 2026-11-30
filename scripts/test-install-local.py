@@ -651,6 +651,30 @@ class CustomerUpdateTests(unittest.TestCase):
                        '本地 Pi：已更新，检查通过', '群聊：已更新，保持停用'):
             self.assertIn(status, self.output.getvalue())
 
+    # Showcase chat 08. Fake the database upgrade, Compose, and loopback API.
+    def test_update_preserves_accepted_showcase_configuration_and_revokes_legacy_key(self):
+        config = self.directory / 'showcase-agent.env'
+        model = 'MODEL_SOURCE=chatgpt\nSHOWCASE_AGENT_SETUP_ID=accepted-setup\n'
+        legacy = model + 'RELIQUARY_API_KEY=legacy-token\nRELIQUARY_API_KEY_ID=9\n'
+        config.write_text(legacy)
+
+        def upgrade(_ctx, _options, _source, _revision):
+            self.assertEqual(config.read_text(), legacy)
+            return ['app', 'frontend', 'showcase', 'showcase-agent']
+
+        with mock.patch.object(self.deployer, 'changed_paths', return_value={'migrations/new.sql'}), \
+             mock.patch.object(installer.admin, 'upgrade_installed', side_effect=upgrade), \
+             mock.patch.object(installer.admin, 'start_application_services') as start, \
+             mock.patch('urllib.request.OpenerDirector.open', side_effect=[
+                 io.BytesIO(b'{"data":[{"name":"showcase-agent","id":9,"status":"active"}]}'),
+                 io.BytesIO(b'{"success":true}'),
+             ]) as request:
+            self.run_update()
+        self.assertEqual(config.read_text(), model)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[1], ['showcase-agent'])
+        self.assertEqual([call.args[0].get_method() for call in request.call_args_list], ['GET', 'DELETE'])
+
     def test_backup_flag_is_forwarded_to_database_upgrade(self):
         with mock.patch.object(self.deployer, 'changed_paths', return_value={'migrations/new.sql'}), \
              mock.patch.object(installer.admin, 'upgrade_installed', return_value=['app', 'frontend']) as upgrade:

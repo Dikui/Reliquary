@@ -556,7 +556,7 @@ class AdminStorageTests(unittest.TestCase):
         runtime, directory, calls, docker = self.agent_runtime("runtime")
         deploy = runtime / "deploy"
         ctx = self.agent_host_context(deploy)
-        (deploy / "showcase-agent.env").write_text("RELIQUARY_API_KEY=synthetic-showcase-api\n")
+        (deploy / "showcase-agent.env").write_text("MODEL_API_KEY=synthetic-showcase-model\n")
         docker_volume = self.root / "docker-volumes/showcase-agent-data"
         docker_volume.mkdir(parents=True)
         (docker_volume / "auth.json").write_text("synthetic-showcase-oauth")
@@ -591,14 +591,27 @@ class AdminStorageTests(unittest.TestCase):
         self.assertFalse((target / "agents/chat/enabled").exists())
         self.assertIn("Feishu agent", output.getvalue())
 
-    def test_showcase_agent_api_key_in_backed_up_storage_rejects_backup(self):
+    # Showcase chat 08. Exercise the backup with a fake Docker runtime.
+    def test_showcase_agent_credentials_in_backed_up_storage_reject_backup(self):
         runtime, _directory, _calls, docker = self.agent_runtime("runtime")
         deploy = runtime / "deploy"
         ctx = self.agent_host_context(deploy)
-        (deploy / "showcase-agent.env").write_text("RELIQUARY_API_KEY=synthetic-showcase-key\n")
-        (runtime / "files/accidental-copy.txt").write_text("synthetic-showcase-key")
-        with self.assertRaisesRegex(admin.AdminError, "Operational credential"):
-            self.agent_backup(ctx, docker)
+        for variable in ("MODEL_API_KEY", "RELIQUARY_API_KEY"):
+            with self.subTest(variable=variable):
+                (deploy / "showcase-agent.env").write_text(f"{variable}=synthetic-showcase-key\n")
+                (runtime / "files/accidental-copy.txt").write_text("synthetic-showcase-key")
+                with self.assertRaisesRegex(admin.AdminError, "Operational credential"):
+                    self.agent_backup(ctx, docker)
+
+    # Showcase chat 08. Fake Docker during a backup taken before legacy config cleanup.
+    def test_legacy_showcase_key_id_in_storage_is_not_a_credential(self):
+        runtime, _directory, _calls, docker = self.agent_runtime("runtime")
+        deploy = runtime / "deploy"
+        ctx = self.agent_host_context(deploy)
+        (deploy / "showcase-agent.env").write_text("RELIQUARY_API_KEY_ID=924617395028\n")
+        (runtime / "files/report.txt").write_text("924617395028")
+        package = self.agent_backup(ctx, docker)
+        self.assertEqual((package / "resources/report.txt").read_text(), "924617395028")
 
     def test_agent_credential_in_state_rejects_backup_and_restarts_agent(self):
         runtime, directory, calls, docker = self.agent_runtime("runtime", leaked='{"leak":"synthetic-feishu-app-value"}\n')

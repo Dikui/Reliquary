@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-import urllib.error
 
 spec = importlib.util.spec_from_file_location('agent_local', Path(__file__).with_name('agent-local.py'))
 agent = importlib.util.module_from_spec(spec)
@@ -49,18 +48,16 @@ class ShowcaseConfigurationTests(unittest.TestCase):
         request.assert_not_called()
         run.assert_not_called()
 
-    def test_chatgpt_relogin_reuses_showcase_key_and_never_mounts_internal_credentials(self):
-        agent.write_env(self.config, {'RELIQUARY_API_KEY': 'showcase-key', 'RELIQUARY_API_KEY_ID': '4'})
-        self.config.chmod(0o644)
-        keys = [{'id': 4, 'name': 'showcase-agent', 'status': 'active'}]
-        with mock.patch.object(agent.HTTP, 'open', side_effect=[io.BytesIO(json.dumps({'data': keys}).encode()),
-                                                             io.BytesIO(b'{"data":{}}')]) as request, \
+    # Showcase chat 08. Stub the loopback API and Docker Compose.
+    def test_new_chatgpt_configuration_runs_login_and_acceptance_without_issuing_a_key(self):
+        with mock.patch.object(agent.HTTP, 'open', side_effect=[io.BytesIO(b'{"data":[]}')]) as request, \
              mock.patch.object(agent.subprocess, 'run') as run:
+            run.return_value.returncode = 1  # No OAuth credential in the assistant volume.
             self.configure('--model-source', 'chatgpt', '--confirm-outflow')
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(agent.read_env(self.config)['RELIQUARY_API_KEY'], 'showcase-key')
-        self.assertEqual(request.call_args.args[0].get_header('Authorization'), 'Bearer showcase-key')
-        up, login, check = [call.args[0] for call in run.call_args_list]
+        self.assertFalse({'RELIQUARY_API_KEY', 'RELIQUARY_API_KEY_ID'} & agent.read_env(self.config).keys())
+        self.assertEqual([call.args[0].get_method() for call in request.call_args_list], ['GET'])
+        up, *_, login, check = [call.args[0] for call in run.call_args_list]
         for command in (up, login, check):
             self.assertEqual(command[:4], ['docker', 'compose', '--project-directory', str(self.root / 'deploy')])
             self.assertIn('showcase-agent', command)
@@ -70,15 +67,26 @@ class ShowcaseConfigurationTests(unittest.TestCase):
         self.assertEqual(self.internal_auth.read_text(), 'internal-pi-credential')
         self.assertEqual(self.chat_auth.read_text(), 'internal-chat-credential')
 
-    def test_api_switch_replaces_invalid_key_and_reports_failed_acceptance(self):
-        agent.write_env(self.config, {'RELIQUARY_API_KEY': 'expired-key', 'RELIQUARY_API_KEY_ID': '4'})
+    # Showcase chat 08. Simulate an existing OAuth credential in the assistant volume.
+    def test_chatgpt_reconfiguration_reuses_login_and_runs_acceptance(self):
+        with mock.patch.object(agent.HTTP, 'open', return_value=io.BytesIO(b'{"data":[]}')), \
+             mock.patch.object(agent.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            self.configure('--model-source', 'chatgpt', '--confirm-outflow')
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertFalse(any('--login' in command for command in commands))
+        self.assertIn('--check', commands[-1])
+
+    # Showcase chat 08. Stub the loopback API and the model acceptance command.
+    def test_api_switch_revokes_only_showcase_keys_and_reports_failed_acceptance(self):
+        agent.write_env(self.config, {'RELIQUARY_API_KEY': 'legacy-key', 'RELIQUARY_API_KEY_ID': '4'})
         keys = [{'id': 4, 'name': 'showcase-agent', 'status': 'active'},
                 {'id': 5, 'name': 'Reliquary Pi', 'status': 'active'},
-                {'id': 6, 'name': 'Reliquary Chat', 'status': 'active'}]
+                {'id': 6, 'name': 'Reliquary Chat', 'status': 'active'},
+                {'id': 7, 'name': 'showcase-agent', 'status': 'expired'}]
         responses = [
             io.BytesIO(json.dumps({'data': keys}).encode()),
-            urllib.error.HTTPError('http://127.0.0.1:18080/api/v1/space', 401, 'invalid key', {}, None),
-            io.BytesIO(b'{"data":{"id":7,"token":"replacement-key"}}'),
+            io.BytesIO(b'{"success":true}'),
             io.BytesIO(b'{"success":true}'),
         ]
         with mock.patch.object(agent.HTTP, 'open', side_effect=responses) as request, \
@@ -91,11 +99,11 @@ class ShowcaseConfigurationTests(unittest.TestCase):
         self.assertIn('验收失败', errors.getvalue())
         self.assertEqual(run.call_count, 2)
         self.assertNotIn('--login', str(run.call_args_list))
-        created, revoked = [call.args[0] for call in request.call_args_list[-2:]]
-        self.assertEqual(json.loads(created.data), {'name': 'showcase-agent'})
-        self.assertEqual((revoked.get_method(), revoked.full_url), ('DELETE', 'http://127.0.0.1:18080/api/v1/space/api-keys/4'))
+        base = 'http://127.0.0.1:18080/api/v1/space/api-keys'
+        self.assertEqual([(call.args[0].get_method(), call.args[0].full_url) for call in request.call_args_list],
+                         [('GET', base), ('DELETE', base + '/4'), ('DELETE', base + '/7')])
         values = agent.read_env(self.config)
-        self.assertEqual(values['RELIQUARY_API_KEY'], 'replacement-key')
+        self.assertFalse({'RELIQUARY_API_KEY', 'RELIQUARY_API_KEY_ID'} & values.keys())
         self.assertEqual(values['MODEL_API_KEY'], 'model-fixture-key')
         self.assertTrue(values['SHOWCASE_AGENT_SETUP_ID'])
 

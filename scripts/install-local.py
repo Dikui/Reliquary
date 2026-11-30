@@ -452,6 +452,12 @@ def update(root, *, backup=False):
 
             agent = load_agent()
             shutil.copy2(SOURCE / 'scripts/agent-local.py', root / 'scripts/agent-local.py')
+            if 'showcase-agent' in plan.images or 'showcase-agent' in services:
+                try:
+                    deployer.migrate_showcase_config(ctx)
+                except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                    results['展示助手'] = f'旧配置清理失败（{error}）'
+                    failures.append('展示助手')
             for label, configured, refresh in (
                 ('本地 Pi', agent.pi_configured, lambda: agent.update_pi(root)),
                 ('群聊', agent.chat_configured, lambda: agent.operate(root, 'update')),

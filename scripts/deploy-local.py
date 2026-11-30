@@ -2,6 +2,7 @@
 """Update an existing local deployment, selecting services from their deployed commits."""
 import argparse
 from contextlib import contextmanager, nullcontext
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -108,8 +109,39 @@ def update(source, directory, *, all_services, dry_run):
     with config_update as rollback:
         for result in summary:
             print(f"- 运行配置：{result}", flush=True)
-        return apply_update(source, directory, plan, all_services=all_services, dry_run=dry_run,
-                            rollback_runtime=rollback)
+        services = apply_update(source, directory, plan, all_services=all_services, dry_run=dry_run,
+                                rollback_runtime=rollback)
+    if not dry_run and ("showcase-agent" in plan.images or "showcase-agent" in services):
+        installed_agent = directory.parent / "scripts/agent-local.py"
+        if installed_agent.is_file():
+            shutil.copy2(source / "scripts/agent-local.py", installed_agent)
+        migrate_showcase_config(plan.ctx)
+    return services
+
+
+def migrate_showcase_config(ctx):
+    path = ctx.root / admin.SHOWCASE_ENV_FILE
+    if not path.is_file():
+        return
+    previous = path.read_bytes()
+    obsolete = {b"RELIQUARY_API_KEY", b"RELIQUARY_API_KEY_ID"}
+    contents = b"".join(line for line in previous.splitlines(keepends=True)
+                        if line.strip().removeprefix(b"export ").partition(b"=")[0].strip() not in obsolete)
+    if contents != previous:
+        mode = path.stat().st_mode & 0o777
+        admin.write_runtime_file(path, contents, 0o600)
+        try:
+            admin.start_application_services(ctx, ["showcase-agent"])
+        except BaseException:
+            admin.write_runtime_file(path, previous, mode)
+            raise
+
+    # Run after the image switch and Compose reconciliation so a failed
+    # rollout can still fall back to an assistant that requires its old key.
+    spec = spec_from_file_location("agent_local", Path(__file__).with_name("agent-local.py"))
+    agent = module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    agent.revoke_showcase_keys(ctx.root)
 
 
 def plan_update(source, directory, head, *, all_services=False, dry_run=False, ctx=None, images=None):
