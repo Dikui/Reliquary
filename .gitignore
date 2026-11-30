@@ -13,6 +13,7 @@
 *_secret
 *.key
 *.crt
+/showcase-agent.env
 
 # IDE和编辑器文件
 *.swp
@@ -22,6 +23,7 @@
 node_modules/
 /dist/
 /agents/chat/dist/
+/agents/showcase/dist/
 /showcase/dist/
 /build/
 *.log

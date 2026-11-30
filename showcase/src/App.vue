@@ -4,6 +4,7 @@ import Catalog from './components/Catalog.vue'
 import Market from './components/Market.vue'
 import ShelfDetail from './components/ShelfDetail.vue'
 import ShelfOverview from './components/ShelfOverview.vue'
+import ShowcaseChat from './components/ShowcaseChat.vue'
 import HeroMedia from './components/HeroMedia.vue'
 import clouLogo from './assets/clou.png'
 import { expandShelf, snapshotDate, type ShelfFilters, type ShelfRow, type ShelfSnapshot } from './data/shelf'
@@ -192,5 +193,6 @@ onBeforeUnmount(() => {
       <span>BESS 储能产品中心</span>
       <span v-if="date">数据截至 <time :datetime="snapshot?.as_of">{{ date }}</time></span>
     </footer>
+    <ShowcaseChat />
   </div>
 </template>

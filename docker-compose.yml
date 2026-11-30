@@ -60,6 +60,34 @@ services:
       timeout: 5s
       retries: 5
 
+  showcase-agent:
+    image: reliquary-showcase-agent:${RELIQUARY_VERSION:-0.8.1}
+    pull_policy: build
+    build:
+      context: ./agents
+      dockerfile: showcase/Dockerfile
+    env_file:
+      - path: ./showcase-agent.env
+        required: false
+    environment:
+      # Default to the display page's selector when showcase-agent.env omits its own.
+      RELIQUARY_SHOWCASE_DEFAULT_LIBRARY: ${RELIQUARY_SHOWCASE_LIBRARY:-}
+      AGENT_DATA_DIR: /data
+      AGENT_PORT: "8790"
+    volumes:
+      - showcase-agent-data:/data
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - Reliquary-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "--input-type=module", "-e", "const r=await fetch('http://127.0.0.1:8790/health');process.exit(r.ok?0:1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
   app:
     image: reliquary-app:${RELIQUARY_VERSION:-0.8.1}
     pull_policy: build
@@ -269,5 +297,6 @@ networks:
     driver: bridge
 
 volumes:
+  showcase-agent-data:
   postgres-data:
   neo4j-data:

@@ -1,0 +1,15 @@
+*
+!chat/
+!chat/package.json
+!chat/tsconfig.json
+!chat/config.ts
+!chat/output.ts
+!chat/pi.ts
+!chat/tools.ts
+!showcase/
+!showcase/package.json
+!showcase/package-lock.json
+!showcase/tsconfig*.json
+!showcase/*.ts
+showcase/*.test.ts
+showcase/*.test-support.ts
