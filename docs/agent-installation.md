@@ -101,7 +101,7 @@ python3 scripts/install-local.py --install --root "$HOME/Reliquary"
 | --- | --- |
 | `deploy/.env` | 端口、数据库凭据、加密密钥与 ChatGPT 回调配置 |
 | `deploy/docker-compose.yml` | 基础服务运行配置 |
-| `deploy/showcase-agent.env` | 展示助手的专用 Key 和模型配置，配置后生成 |
+| `deploy/showcase-agent.env` | 展示助手的模型配置，配置后生成 |
 | `showcase-agent-data` 卷中的 `/data/auth.json` | 助手独立的 ChatGPT 凭据，登录后生成 |
 | `scripts/agent-local.py` | 已安装的 Agent 配置和运维入口 |
 | `scripts/pi` | 本地 Pi 容器启动器 |
@@ -212,17 +212,17 @@ Agent 对话模型与资料后台处理配置分别设置。需要摘要、实�
 
 ### 配置并验收展示页对话助手
 
-先确认部署选中了开启货架的展示库，客户已审阅展示内容，并同意访客问题、裁剪后的货架数据和页面内的历史轮次发给所选模型服务商。接着在客户终端执行。
+助手只调用当前展示库的展示查询接口。先确认部署选中了开启货架的展示库，客户已审阅展示内容，并同意访客问题、裁剪后的货架数据和页面内的历史轮次发给所选模型服务商。接着在客户终端执行。
 
 ~~~sh
 python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure
 ~~~
 
-默认使用单独的 ChatGPT 订阅。请客户在部署电脑的浏览器打开终端中的授权页并完成回调。首次登录和重新登录都执行同一命令。切换到客户 API 时在同一向导改选 API，由客户输入支持工具调用的模型配置。使用非交互参数时传入 `--confirm-outflow`，API 密钥从 `RELIQUARY_SHOWCASE_MODEL_API_KEY` 读取。重新登录与 API 模式的参数示例见[展示页对话助手](local-deployment.md#配置展示页对话助手)。
+默认使用单独的 ChatGPT 订阅。首次登录时，请客户在部署电脑的浏览器打开终端中的授权页并完成回调。已有登录可直接沿用，需要重新授权时在同一交互向导中确认。切换到客户 API 时在同一向导改选 API，由客户输入支持工具调用的模型配置。使用非交互参数时传入 `--confirm-outflow`，API 密钥从 `RELIQUARY_SHOWCASE_MODEL_API_KEY` 读取。参数示例见[展示页对话助手](local-deployment.md#配置展示页对话助手)。
 
 终端须显示验收成功及固定货架问题的回答。再打开实际展示端口（默认 `http://127.0.0.1:8081`），确认入口可见并提一个与展示库相关的问题。验收失败时页面隐藏入口，运行 `docker compose --project-directory "$HOME/Reliquary/deploy" logs --tail 100 showcase-agent` 检查原因，并访问 `/api/v1/showcase/chat/status` 确认就绪状态。
 
-在管理端「设置 → API 集成」可吊销 `showcase-agent` 专用 Key。修正后重跑配置命令会自动发放有效 Key。主动更换时在同一命令加 `--rotate-key`，完成后重新验收。备份恢复后重新配置模型和 Key，并按需重新登录。
+备份恢复后重新配置模型并按需重新登录。
 
 ## 5. 配置并验证本地 Pi
 

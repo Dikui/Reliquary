@@ -146,7 +146,7 @@ class DeploymentTests(unittest.TestCase):
         temp, source, directory = self.fixture()
         self.addCleanup(temp.cleanup)
         with mock.patch.object(deployer.admin, 'clean_revision', return_value='head'), \
-             mock.patch.object(deployer.admin, 'Context'), \
+             mock.patch.object(deployer.admin.Context, 'compose'), \
              mock.patch.object(deployer.admin, 'runtime_images', return_value={
                  name: {'id': name, 'reference': name, 'labels': {'org.opencontainers.image.revision': 'base'}}
                  for name in deployer.SERVICES}), \
@@ -432,6 +432,60 @@ class DeploymentTests(unittest.TestCase):
              mock.patch.object(deployer, 'apply_update', side_effect=apply), \
              redirect_stdout(io.StringIO()):
             self.assertEqual(deployer.deploy(source, directory), ['app', 'frontend', 'showcase'])
+
+    # Showcase chat 08. Fake the deployed images, Compose, and loopback API.
+    def test_local_deploy_removes_legacy_showcase_key_even_without_image_changes(self):
+        temp, source, directory = self.fixture()
+        self.addCleanup(temp.cleanup)
+        config = directory / 'showcase-agent.env'
+        model = "MODEL_SOURCE=api\nMODEL_API_KEY='model-$fixture'\nSHOWCASE_AGENT_SETUP_ID=accepted-setup\n"
+        legacy = 'RELIQUARY_API_KEY=legacy-token\nRELIQUARY_API_KEY_ID=9\n' + model
+        config.write_text(legacy)
+        (source / 'scripts').mkdir()
+        (source / 'scripts/agent-local.py').write_text('current entry point')
+        installed_agent = directory.parent / 'scripts/agent-local.py'
+        installed_agent.parent.mkdir()
+        installed_agent.write_text('legacy entry point')
+
+        def restart(_ctx, services):
+            self.assertEqual(services, ['showcase-agent'])
+            self.assertEqual(config.read_text(), model)
+
+        with self.deployed_changes(set()), \
+             mock.patch.object(deployer.admin, 'start_application_services', side_effect=restart) as start, \
+             mock.patch('urllib.request.OpenerDirector.open', side_effect=[
+                 io.BytesIO(b'{"data":[{"name":"showcase-agent","id":9,"status":"active"}]}'),
+                 io.BytesIO(b'{"success":true}'),
+             ]) as request, redirect_stdout(io.StringIO()):
+            self.assertEqual(deployer.deploy(source, directory, dry_run=True), [])
+            self.assertEqual(config.read_text(), legacy)
+            self.assertEqual(installed_agent.read_text(), 'legacy entry point')
+            start.assert_not_called()
+            request.assert_not_called()
+            self.assertEqual(deployer.deploy(source, directory), [])
+        self.assertEqual(config.read_text(), model)
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(installed_agent.read_text(), 'current entry point')
+        start.assert_called_once()
+        base = 'http://127.0.0.1:8080/api/v1/space/api-keys'
+        self.assertEqual([(call.args[0].get_method(), call.args[0].full_url) for call in request.call_args_list],
+                         [('GET', base), ('DELETE', base + '/9')])
+
+    # Showcase chat 08. Fail the Compose restart before any loopback API calls.
+    def test_failed_showcase_restart_restores_configuration_for_retry(self):
+        temp, source, directory = self.fixture()
+        self.addCleanup(temp.cleanup)
+        config = directory / 'showcase-agent.env'
+        legacy = 'RELIQUARY_API_KEY=legacy-token\nSHOWCASE_AGENT_SETUP_ID=accepted-setup\n'
+        config.write_text(legacy)
+        with self.deployed_changes(set()), \
+             mock.patch.object(deployer.admin, 'start_application_services',
+                               side_effect=subprocess.CalledProcessError(1, ['docker', 'compose', 'up'])), \
+             mock.patch('urllib.request.OpenerDirector.open') as request, redirect_stdout(io.StringIO()), \
+             self.assertRaises(subprocess.CalledProcessError):
+            deployer.deploy(source, directory)
+        self.assertEqual(config.read_text(), legacy)
+        request.assert_not_called()
 
     def test_local_deploy_requires_manual_merge_for_edited_compose_or_custom_override(self):
         for conflict in ('docker-compose.yml', 'COMPOSE_FILE'):

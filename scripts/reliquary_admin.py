@@ -1200,8 +1200,10 @@ def create_package(ctx, destination, args, kind="pack", previous=None):
                     metadata["delivery"] = True
                 json_write(stage / "manifest.json", metadata)
                 agent_secrets = read_env(agent / "agent.env") if agent and (agent / "agent.env").is_file() else {}
-                showcase_env = ctx.root / SHOWCASE_ENV_FILE
-                showcase_secrets = {f"SHOWCASE_{k}": v for k, v in read_env(showcase_env).items()} if showcase_env.is_file() else {}
+                # A pre-upgrade backup can still encounter the legacy token.
+                showcase_env = read_env(ctx.root / SHOWCASE_ENV_FILE)
+                showcase_env.pop("RELIQUARY_API_KEY_ID", None)
+                showcase_secrets = {f"SHOWCASE_{k}": v for k, v in showcase_env.items()}
                 scan_secrets(stage, {**effective, **{k: v for k, v in ctx.env.items() if SECRET.search(k)},
                                      **agent_secrets, **showcase_secrets})
                 scan_overrides = {} if ctx.direct or ctx.local_server else {"RELIQUARY_ADMIN_CLI_SCAN_HOST": str(stage)}

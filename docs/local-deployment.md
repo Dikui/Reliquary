@@ -195,19 +195,19 @@ python3 scripts/install-local.py --update --root "$HOME/Reliquary"
 
 在 `deploy/.env` 设置 `RELIQUARY_SHOWCASE_LIBRARY` 可指定展示库，值为开启货架的库 ID 或目录名。已有部署修改该值后，从 `deploy/` 运行 `docker compose up -d --no-build --wait app showcase-agent`。留空时，展示页和对话助手选择唯一开启货架的库。没有符合条件的库或存在多个候选库时，页面会提示配置问题。
 
-展示页的 nginx 将 `GET /api/v1/showcase/shelf` 转给 app，将 `POST /api/v1/showcase/chat` 和 `GET /api/v1/showcase/chat/status` 转给助手。其他 `/api/`、`/mcp` 和 `/files` 路径返回 404。
+展示页的 nginx 将 `GET /api/v1/showcase/{shelf,overview,find,models/:id}` 和 `POST /api/v1/showcase/query` 转给 app，将 `POST /api/v1/showcase/chat` 和 `GET /api/v1/showcase/chat/status` 转给助手。其他 `/api/`、`/mcp` 和 `/files` 路径返回 404。
 
 由安装脚本生成且未自定义的运行 Compose 可通过客户一键更新或 `deploy-local.py` 加入展示页和助手。需要人工合并时，从源码用 `docker compose --env-file "$HOME/Reliquary/deploy/.env" build showcase showcase-agent` 构建镜像，将 `showcase`、`showcase-agent` 及 `showcase-agent-data` 数据卷合并到运行 Compose。两个服务引用已构建的镜像，移除 `build`，设置 `pull_policy: never`。从 `deploy/` 执行 `docker compose up -d --no-build --wait showcase showcase-agent`。
 
 ### 配置展示页对话助手
 
-配置前向客户说明并取得同意。访客问题、裁剪后的货架数据和页面内的历史轮次会逐轮发送给所选模型服务商。客户需确认展示库中的型号、销售状态、备注及资料缺项适合对外。助手使用全权限的专用 Reliquary API Key，通过代码限制为当前展示库的三个只读货架工具。[ADR 0031](adr/0031-showcase-chat-agent.md)
+配置前向客户说明并取得同意。访客问题、裁剪后的货架数据和页面内的历史轮次会逐轮发送给所选模型服务商。客户需确认展示库中的型号、销售状态、备注及资料缺项适合对外。助手通过展示页 nginx 只调用后端的展示查询接口，读取当前展示库的概览、查找结果、筛选结果和型号详情。[ADR 0031](adr/0031-showcase-chat-agent.md)
 
 ~~~sh
 python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure
 ~~~
 
-手动准备运行目录时，可从源码执行 `python3 scripts/agent-local.py showcase-configure --root "$HOME/Reliquary"`。默认使用 ChatGPT 订阅。在部署电脑的浏览器打开终端给出的授权页，登录为助手准备的独立账号，由浏览器返回 `http://localhost:1455/auth/callback`。重新登录用同一命令再次选 ChatGPT。要切换到 API，选择客户 API 并填写协议、根地址、支持工具调用的模型名、密钥和上下文限制。使用脚本传参时须提供 `--confirm-outflow`。
+手动准备运行目录时，可从源码执行 `python3 scripts/agent-local.py showcase-configure --root "$HOME/Reliquary"`。默认使用 ChatGPT 订阅。首次登录时，在部署电脑的浏览器打开终端给出的授权页，登录为助手准备的独立账号，由浏览器返回 `http://localhost:1455/auth/callback`。已有登录可直接沿用，需重新授权时用同一交互命令选择 ChatGPT，再确认重新授权。要切换到 API，选择客户 API 并填写协议、根地址、支持工具调用的模型名、密钥和上下文限制。使用脚本传参时须提供 `--confirm-outflow`。
 
 ~~~sh
 python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure --model-source chatgpt --confirm-outflow
@@ -218,7 +218,7 @@ python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure --confirm-ou
   --context-window 128000 --max-tokens 8192
 ~~~
 
-命令会复用仍有效的助手 Key，失效时创建新 Key 并吊销原 Key。可在「设置 → API 集成」按名称 `showcase-agent` 单独吊销。主动轮换时在上述配置命令加 `--rotate-key`。轮换后终端会用新 Key 重新验收。`deploy/showcase-agent.env` 与助手数据卷中的 `auth.json` 权限为 `0600`。备份包省略这两处配置和凭据，恢复后重新运行配置命令。
+从第一版升级时，一键更新和 `deploy-local.py` 会在镜像切换成功后清理旧的助手凭据，沿用已有模型配置和验收状态。若清理失败，修正原因后重跑更新即可继续清理。运行配置命令也会清理旧凭据，并重新验收。`deploy/showcase-agent.env` 保存模型配置，ChatGPT 登录凭据保存在助手数据卷中的 `auth.json`。两个文件的权限均为 `0600`。备份包省略这两处配置和凭据，恢复后重新运行配置命令。
 
 验收先检查助手的 status 处理，再让模型用固定问题查询一个当前型号。成功时终端打印货架工具回答，展示页显示入口。验收失败时按终端原因修复模型、网络、订阅额度或展示库配置，再重跑命令。ChatGPT 回调失败时检查授权是否在部署电脑上完成、1455 端口是否被另一登录进程占用。
 

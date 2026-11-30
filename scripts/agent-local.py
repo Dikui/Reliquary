@@ -855,15 +855,24 @@ def showcase_model(args, previous, interactive):
     return values
 
 
-def showcase_key_valid(base, token):
-    request = urllib.request.Request(base + '/api/v1/space', headers={'Authorization': 'Bearer ' + token})
-    try:
-        with HTTP.open(request, timeout=30):
-            return True
-    except urllib.error.HTTPError as error:
-        if error.code == 401:
-            return False
-        raise ValueError(f'Reliquary HTTP {error.code}，无法确认展示助手 Key 是否有效') from None
+def revoke_showcase_keys(directory):
+    base = 'http://127.0.0.1:' + read_env(directory / '.env').get('APP_PORT', '8080')
+    for entry in api(base, '/space/api-keys'):
+        if entry['name'] == SHOWCASE_NAME:
+            api(base, f"/space/api-keys/{entry['id']}", method='DELETE')
+
+
+def showcase_login_needed(compose, interactive):
+    probe = """
+import { join } from 'node:path';
+import { readStoredCredential } from '@earendil-works/pi-coding-agent';
+const path = join(process.env.AGENT_DATA_DIR || '/data', 'auth.json');
+process.exitCode = readStoredCredential('openai-codex', path)?.type === 'oauth' ? 0 : 1;
+"""
+    result = subprocess.run([*compose, 'exec', '-T', SHOWCASE_NAME, 'node', '--input-type=module', '-e', probe])
+    if result.returncode != 0:
+        return True
+    return interactive and input('已有展示助手的 ChatGPT 登录，是否重新授权？[y/N]：').strip().lower() in ('y', 'yes')
 
 
 def configure_showcase(root, args):
@@ -878,28 +887,18 @@ def configure_showcase(root, args):
     if not interactive and not args.model_source:
         raise ValueError('非交互配置须传入 --model-source')
     directory = root / 'deploy'
-    base = 'http://127.0.0.1:' + read_env(directory / '.env').get('APP_PORT', '8080')
     path = directory / 'showcase-agent.env'
     previous = read_env(path) if path.is_file() else {}
     values = showcase_model(args, previous, interactive)
-    keys = [entry for entry in api(base, '/space/api-keys') if entry['name'] == SHOWCASE_NAME]
-    key = previous.get('RELIQUARY_API_KEY')
-    key_id = previous.get('RELIQUARY_API_KEY_ID')
-    if (args.rotate_key or not key or not any(str(entry['id']) == key_id and entry['status'] == 'active' for entry in keys)
-            or not showcase_key_valid(base, key)):
-        created = api(base, '/space/api-keys', {'name': SHOWCASE_NAME})
-        key, key_id = created['token'], str(created['id'])
-    values.update(RELIQUARY_API_KEY=key, RELIQUARY_API_KEY_ID=key_id, SHOWCASE_AGENT_SETUP_ID=secrets.token_hex(16))
+    revoke_showcase_keys(directory)
+    values['SHOWCASE_AGENT_SETUP_ID'] = secrets.token_hex(16)
     write_env(path, values)
 
     compose = ['docker', 'compose', '--project-directory', str(directory)]
     node = ['node', '--use-env-proxy', 'dist/showcase/main.js']
     subprocess.run([*compose, 'up', '-d', '--no-deps', '--no-build', '--pull', 'never',
                     '--wait', '--wait-timeout', '120', SHOWCASE_NAME], check=True)
-    for entry in keys:
-        if str(entry['id']) != key_id and entry['status'] in ('active', 'expired'):
-            api(base, f"/space/api-keys/{entry['id']}", method='DELETE')
-    if values['MODEL_SOURCE'] == 'chatgpt':
+    if values['MODEL_SOURCE'] == 'chatgpt' and showcase_login_needed(compose, interactive):
         print('请在部署电脑的浏览器中完成展示助手的独立 ChatGPT 授权。', flush=True)
         subprocess.run([*compose, 'run', '--rm', '--no-deps', '--pull', 'never', '-p', '127.0.0.1:1455:1455',
                         '-e', 'PI_OAUTH_CALLBACK_HOST=0.0.0.0', SHOWCASE_NAME, *node, '--login'], check=True)
@@ -926,12 +925,11 @@ def main():
     pi.add_argument('--proxy', help='容器可访问的模型代理；省略沿用已有设置，- 改为直连')
     showcase = parser.add_argument_group('showcase-configure 参数')
     showcase.add_argument('--confirm-outflow', action='store_true', help='确认已取得展示助手数据外流同意')
-    showcase.add_argument('--rotate-key', action='store_true', help='更换展示助手专用 Reliquary API Key')
     args = parser.parse_args()
     if args.model_source and args.action not in ('pi-configure', 'showcase-configure'):
         parser.error('--model-source 等参数只用于 pi-configure 或 showcase-configure')
-    if (args.confirm_outflow or args.rotate_key) and args.action != 'showcase-configure':
-        parser.error('--confirm-outflow 和 --rotate-key 只用于 showcase-configure')
+    if args.confirm_outflow and args.action != 'showcase-configure':
+        parser.error('--confirm-outflow 只用于 showcase-configure')
     try:
         with maintenance_lock(args.root.resolve()):
             if args.action == 'configure':
