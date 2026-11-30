@@ -16,7 +16,13 @@ import reliquary_admin as admin
 
 SOURCE = Path(__file__).resolve().parent.parent
 BASE_APPLICATION_SERVICES = ("app", "frontend")
-SERVICES = (*BASE_APPLICATION_SERVICES, "showcase")
+OPTIONAL_APPLICATION_SERVICES = {"showcase": "showcase/Dockerfile", "showcase-agent": "agents/showcase/Dockerfile"}
+SERVICES = (*BASE_APPLICATION_SERVICES, *OPTIONAL_APPLICATION_SERVICES)
+SHOWCASE_AGENT_SHARED_FILES = {
+    "agents/package.json", "agents/package-lock.json",
+    "agents/chat/package.json", "agents/chat/tsconfig.json", "agents/chat/config.ts",
+    "agents/chat/output.ts", "agents/chat/pi.ts", "agents/chat/tools.ts",
+}
 
 
 def git(source, *args):
@@ -36,11 +42,14 @@ def affected(paths):
         return set(SERVICES)
     selected = set()
     for name in paths:
+        if name.endswith(("_test.go", ".test.ts", ".test-support.ts")) or name.startswith("scripts/test-"):
+            continue
+        if name.startswith("agents/showcase/") or name in SHOWCASE_AGENT_SHARED_FILES:
+            selected.add("showcase-agent")
+            continue
         if name.startswith(('agents/chat/', 'agents/feishu/', 'agents/pi/')) or name == 'scripts/agent-local.py':
             continue  # Optional agent entries have their own images and state-preserving updates.
         if name.startswith(("docs/", ".scratch/", ".github/", "config/prompt_templates/")) or name.startswith(("README", "AGENTS.md", "CLAUDE.md")) or name == ".claude/launch.json":
-            continue
-        if name.endswith(("_test.go", ".test.ts")) or name.startswith("scripts/test-"):
             continue
         if name.startswith(("internal/handler/", "internal/router/")):
             selected.update(SERVICES)
@@ -129,8 +138,9 @@ def plan_update(source, directory, head, *, all_services=False, dry_run=False, c
                        (name.startswith("config/") and not name.startswith("config/prompt_templates/"))
                        or name in {"docker-compose.yml", ".env.example"}}
     candidates = set(differences)
-    if "docker-compose.yml" in runtime_changes and (source / "showcase/Dockerfile").is_file():
-        candidates.add("showcase")
+    if "docker-compose.yml" in runtime_changes:
+        candidates.update(service for service, dockerfile in OPTIONAL_APPLICATION_SERVICES.items()
+                          if (source / dockerfile).is_file())
     selected = candidates if all_services or differences["frontend"] is None else {
         service for service in candidates if service in affected(differences.get(service))}
     if runtime_changes:
@@ -230,8 +240,8 @@ def regenerate_compose(live, desired, previous, env, render):
         current = json.loads(live.read_text())
         project = current["name"]
         current_images = {service: current["services"][service]["image"] for service in BASE_APPLICATION_SERVICES}
-        if "showcase" in current["services"]:
-            current_images["showcase"] = current["services"]["showcase"]["image"]
+        current_images.update({service: current["services"][service]["image"]
+                               for service in OPTIONAL_APPLICATION_SERVICES if service in current["services"]})
     except (ValueError, KeyError, TypeError) as error:
         raise config_conflict(live.name) from error
     if previous is None or not desired.is_file():
@@ -248,7 +258,7 @@ def regenerate_compose(live, desired, previous, env, render):
     for config in (old, new):
         for service, image in current_images.items():
             spec = config.get("services", {}).get(service)
-            if service == "showcase" and config is old and spec is None:
+            if service in OPTIONAL_APPLICATION_SERVICES and config is old and spec is None:
                 continue
             if not spec or spec.get("pull_policy") != "never":
                 raise config_conflict(live.name)
@@ -257,14 +267,16 @@ def regenerate_compose(live, desired, previous, env, render):
         return None
     if current != old:
         raise config_conflict(live.name)
-    # The showcase is the only application service that can be added automatically.
-    added_showcase = "showcase" not in old["services"] and "showcase" in new["services"]
+    added = OPTIONAL_APPLICATION_SERVICES.keys() & (new["services"].keys() - old["services"].keys())
 
     def infrastructure(config):
-        return {**config, "services": {name: spec if name not in SERVICES else {
+        volumes = dict(config.get("volumes", {}))
+        if "showcase-agent" in added and "showcase-agent-data" not in old.get("volumes", {}):
+            volumes.pop("showcase-agent-data", None)
+        return {**config, "volumes": volumes, "services": {name: spec if name not in SERVICES else {
             key: spec.get(key) for key in ("volumes", "networks", "network_mode", "ports",
                                           "depends_on", "container_name", "env_file")
-        } for name, spec in config["services"].items() if not (added_showcase and name == "showcase")}}
+        } for name, spec in config["services"].items() if name not in added}}
     if infrastructure(old) != infrastructure(new):
         raise config_conflict(live.name + "（基础服务或应用挂载、网络、端口、依赖已变更）")
     return (json.dumps(new, indent=2) + "\n").encode()
@@ -404,8 +416,9 @@ def apply_update(source, directory, plan, *, all_services=False, dry_run=False, 
             admin.record_runtime(ctx, source)
     except BaseException:
         try:
-            if started and "showcase" in services and "showcase" not in images:
-                ctx.compose("rm", "--force", "--stop", "showcase")
+            added_services = [name for name in services if name not in images]
+            if started and added_services:
+                ctx.compose("rm", "--force", "--stop", *added_services)
         finally:
             for path, contents in saved.items():
                 if contents is None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configure and operate the installed Feishu and local Pi entries."""
+"""Configure and operate the installed chat, local Pi and showcase entries."""
 import argparse
 import contextlib
 import fcntl
@@ -11,6 +11,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -50,10 +51,10 @@ def write_env(path, values):
             os.unlink(temporary)
 
 
-def api(base, path, body=None):
+def api(base, path, body=None, *, method=None):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(base + '/api/v1' + path, data=data,
-                                     headers={'Content-Type': 'application/json'})
+                                     headers={'Content-Type': 'application/json'}, method=method)
     try:
         with HTTP.open(request, timeout=30) as response:
             result = json.load(response)
@@ -801,23 +802,136 @@ def update_pi(root):
     return True
 
 
+SHOWCASE_NAME = 'showcase-agent'
+SHOWCASE_MODEL_KEY_ENV = 'RELIQUARY_SHOWCASE_MODEL_API_KEY'
+SHOWCASE_DATA_OUTFLOW_NOTICE = (
+    '启用展示页对话助手后，访客问题、裁剪后的货架数据、页面内的历史轮次会逐轮发送给所选模型服务商。'
+    '资料库正文、文件和数据库不会整体同步到外部。'
+)
+
+
+def showcase_model(args, previous, interactive):
+    source = args.model_source
+    if not source:
+        choice = input('模型来源 [1. ChatGPT 订阅（默认）/ 2. 客户 API]：').strip()
+        if choice not in ('', '1', '2'):
+            raise ValueError('请选择 1 或 2')
+        source = 'api' if choice == '2' else 'chatgpt'
+    protocol, url, name = args.model_api, args.model_base_url, args.model
+    key = os.environ.get(SHOWCASE_MODEL_KEY_ENV, '').strip() if source == 'api' else ''
+    window, tokens = args.context_window, args.max_tokens
+    if interactive:
+        if source == 'api':
+            protocol = protocol or input('模型协议 [openai-completions / openai-responses / anthropic-messages]：').strip()
+            url = url or input('模型 API 根地址：').strip()
+            key = key or getpass.getpass('模型 API Key：').strip()
+            window = int(input(f'上下文上限 [{window}]：').strip() or window)
+            tokens = int(input(f'输出上限 [{tokens}]：').strip() or tokens)
+        if not name:
+            default = (previous.get('MODEL_NAME') if previous.get('MODEL_SOURCE') == source else None)
+            default = default or ('gpt-6.1-sol' if source == 'chatgpt' else '')
+            name = input(f'模型名称 [{default}]：').strip() or default
+    if not 0 < tokens < window <= 2**53 - 1:
+        raise ValueError('模型输出上限须为正整数且小于上下文上限')
+    values = {'MODEL_SOURCE': source, 'MODEL_CONTEXT_WINDOW': window, 'MODEL_MAX_TOKENS': tokens}
+    if source == 'api':
+        parsed = urllib.parse.urlsplit(url or '')
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname or
+                parsed.username is not None or parsed.query or parsed.fragment or not name or
+                protocol not in MODEL_APIS or not key):
+            raise ValueError(f'请填写模型协议、根地址、模型名称和 API Key。非交互模式从 {SHOWCASE_MODEL_KEY_ENV} 读取 Key')
+        values.update(MODEL_NAME=name, MODEL_API=protocol, MODEL_BASE_URL=url, MODEL_API_KEY=key)
+    elif name:
+        values['MODEL_NAME'] = name
+    proxy = args.proxy
+    if interactive and proxy is None:
+        proxy = input('容器可访问的模型代理 [留空沿用，输入 - 改为直连]：').strip() or None
+    for variable in ('HTTP_PROXY', 'HTTPS_PROXY'):
+        if proxy and proxy != '-':
+            values[variable] = proxy
+        elif proxy is None and previous.get(variable):
+            values[variable] = previous[variable]
+    values['NO_PROXY'] = 'app,localhost,127.0.0.1'
+    return values
+
+
+def showcase_key_valid(base, token):
+    request = urllib.request.Request(base + '/api/v1/space', headers={'Authorization': 'Bearer ' + token})
+    try:
+        with HTTP.open(request, timeout=30):
+            return True
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            return False
+        raise ValueError(f'Reliquary HTTP {error.code}，无法确认展示助手 Key 是否有效') from None
+
+
+def configure_showcase(root, args):
+    interactive = sys.stdin.isatty() and not args.model_source
+    print(SHOWCASE_DATA_OUTFLOW_NOTICE, flush=True)
+    if not args.confirm_outflow:
+        if not interactive:
+            raise ValueError('非交互配置须在客户同意数据外流后传入 --confirm-outflow')
+        if input('同意上述数据外流并配置展示助手？[y/N]：').strip().lower() not in ('y', 'yes'):
+            print('已取消展示助手配置。')
+            return
+    if not interactive and not args.model_source:
+        raise ValueError('非交互配置须传入 --model-source')
+    directory = root / 'deploy'
+    base = 'http://127.0.0.1:' + read_env(directory / '.env').get('APP_PORT', '8080')
+    path = directory / 'showcase-agent.env'
+    previous = read_env(path) if path.is_file() else {}
+    values = showcase_model(args, previous, interactive)
+    keys = [entry for entry in api(base, '/space/api-keys') if entry['name'] == SHOWCASE_NAME]
+    key = previous.get('RELIQUARY_API_KEY')
+    key_id = previous.get('RELIQUARY_API_KEY_ID')
+    if (args.rotate_key or not key or not any(str(entry['id']) == key_id and entry['status'] == 'active' for entry in keys)
+            or not showcase_key_valid(base, key)):
+        created = api(base, '/space/api-keys', {'name': SHOWCASE_NAME})
+        key, key_id = created['token'], str(created['id'])
+    values.update(RELIQUARY_API_KEY=key, RELIQUARY_API_KEY_ID=key_id, SHOWCASE_AGENT_SETUP_ID=secrets.token_hex(16))
+    write_env(path, values)
+
+    compose = ['docker', 'compose', '--project-directory', str(directory)]
+    node = ['node', '--use-env-proxy', 'dist/showcase/main.js']
+    subprocess.run([*compose, 'up', '-d', '--no-deps', '--no-build', '--pull', 'never',
+                    '--wait', '--wait-timeout', '120', SHOWCASE_NAME], check=True)
+    for entry in keys:
+        if str(entry['id']) != key_id and entry['status'] in ('active', 'expired'):
+            api(base, f"/space/api-keys/{entry['id']}", method='DELETE')
+    if values['MODEL_SOURCE'] == 'chatgpt':
+        print('请在部署电脑的浏览器中完成展示助手的独立 ChatGPT 授权。', flush=True)
+        subprocess.run([*compose, 'run', '--rm', '--no-deps', '--pull', 'never', '-p', '127.0.0.1:1455:1455',
+                        '-e', 'PI_OAUTH_CALLBACK_HOST=0.0.0.0', SHOWCASE_NAME, *node, '--login'], check=True)
+    print('正在验收展示助手，调用模型会消耗少量额度。', flush=True)
+    try:
+        subprocess.run([*compose, 'exec', '-T', SHOWCASE_NAME, *node, '--check'], check=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('展示助手验收失败，请根据上方原因修正配置后重试') from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['configure', 'login', 'check', 'start', 'stop', 'status', 'update',
-                                           'pi-configure', 'pi-update'])
+                                           'pi-configure', 'pi-update', 'showcase-configure'])
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent.parent)
-    pi = parser.add_argument_group('pi-configure 非交互参数（给出 --model-source 时不再提问）')
-    pi.add_argument('--model-source', choices=['api', 'chatgpt'], help='api 为客户 API，chatgpt 为网页中已测试的 ChatGPT 聊天模型')
-    pi.add_argument('--model', help='API 模式的模型名称；ChatGPT 模式按名称或 ID 选择，没有对应聊天模型时用已登录账号自动创建，默认 ' + PI_CHATGPT_MODEL)
+    pi = parser.add_argument_group('pi-configure 和 showcase-configure 模型参数（给出 --model-source 时不再提问）')
+    pi.add_argument('--model-source', choices=['api', 'chatgpt'], help='客户 API 或 ChatGPT 订阅')
+    pi.add_argument('--model', help='模型名称。Pi 订阅模式也可按网页聊天模型 ID 选择')
     pi.add_argument('--model-api', choices=MODEL_APIS, help='API 模式的协议')
-    pi.add_argument('--model-base-url', help='API 模式的根地址；Key 从环境变量 ' + PI_MODEL_KEY_ENV + ' 读取')
+    pi.add_argument('--model-base-url', help=f'API 根地址。Key 按入口从 {PI_MODEL_KEY_ENV} 或 {SHOWCASE_MODEL_KEY_ENV} 读取')
     pi.add_argument('--context-window', type=int, default=128000)
     pi.add_argument('--max-tokens', type=int, default=8192)
     pi.add_argument('--workspace', type=Path, help='Pi 只读工作文件夹，默认沿用已有设置或运行目录下 workspace')
     pi.add_argument('--proxy', help='容器可访问的模型代理；省略沿用已有设置，- 改为直连')
+    showcase = parser.add_argument_group('showcase-configure 参数')
+    showcase.add_argument('--confirm-outflow', action='store_true', help='确认已取得展示助手数据外流同意')
+    showcase.add_argument('--rotate-key', action='store_true', help='更换展示助手专用 Reliquary API Key')
     args = parser.parse_args()
-    if args.model_source and args.action != 'pi-configure':
-        parser.error('--model-source 等参数只用于 pi-configure')
+    if args.model_source and args.action not in ('pi-configure', 'showcase-configure'):
+        parser.error('--model-source 等参数只用于 pi-configure 或 showcase-configure')
+    if (args.confirm_outflow or args.rotate_key) and args.action != 'showcase-configure':
+        parser.error('--confirm-outflow 和 --rotate-key 只用于 showcase-configure')
     try:
         with maintenance_lock(args.root.resolve()):
             if args.action == 'configure':
@@ -826,6 +940,8 @@ def main():
                 configure_pi(args.root.resolve(), options=args if args.model_source else None)
             elif args.action == 'pi-update':
                 update_pi(args.root.resolve())
+            elif args.action == 'showcase-configure':
+                configure_showcase(args.root.resolve(), args)
             else:
                 operate(args.root.resolve(), args.action)
     except (ValueError, OSError, subprocess.CalledProcessError, EOFError) as error:

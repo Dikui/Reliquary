@@ -3,14 +3,101 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 spec = importlib.util.spec_from_file_location('agent_local', Path(__file__).with_name('agent-local.py'))
 agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
+
+
+class ShowcaseConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        (self.root / 'logs').mkdir()
+        agent.write_env(self.root / 'deploy/.env', {'APP_PORT': '18080'})
+        self.config = self.root / 'deploy/showcase-agent.env'
+        self.internal_auth = self.root / 'agents/pi/data/agent/auth.json'
+        self.internal_auth.parent.mkdir(parents=True)
+        self.internal_auth.write_text('internal-pi-credential')
+        self.chat_auth = self.root / 'agents/chat/data/auth.json'
+        self.chat_auth.parent.mkdir(parents=True)
+        self.chat_auth.write_text('internal-chat-credential')
+
+    def configure(self, *args):
+        with mock.patch.object(sys, 'argv', ['agent-local.py', 'showcase-configure', '--root', str(self.root), *args]):
+            agent.main()
+
+    def test_noninteractive_configuration_requires_consent_before_touching_credentials(self):
+        with mock.patch.object(sys.stdin, 'isatty', return_value=False), \
+             mock.patch.object(agent.HTTP, 'open') as request, \
+             mock.patch.object(agent.subprocess, 'run') as run, \
+             contextlib.redirect_stdout(io.StringIO()) as output, \
+             contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            self.configure('--model-source', 'chatgpt')
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn('访客问题、裁剪后的货架数据、页面内的历史轮次', output.getvalue())
+        self.assertFalse(self.config.exists())
+        request.assert_not_called()
+        run.assert_not_called()
+
+    def test_chatgpt_relogin_reuses_showcase_key_and_never_mounts_internal_credentials(self):
+        agent.write_env(self.config, {'RELIQUARY_API_KEY': 'showcase-key', 'RELIQUARY_API_KEY_ID': '4'})
+        self.config.chmod(0o644)
+        keys = [{'id': 4, 'name': 'showcase-agent', 'status': 'active'}]
+        with mock.patch.object(agent.HTTP, 'open', side_effect=[io.BytesIO(json.dumps({'data': keys}).encode()),
+                                                             io.BytesIO(b'{"data":{}}')]) as request, \
+             mock.patch.object(agent.subprocess, 'run') as run:
+            self.configure('--model-source', 'chatgpt', '--confirm-outflow')
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(agent.read_env(self.config)['RELIQUARY_API_KEY'], 'showcase-key')
+        self.assertEqual(request.call_args.args[0].get_header('Authorization'), 'Bearer showcase-key')
+        up, login, check = [call.args[0] for call in run.call_args_list]
+        for command in (up, login, check):
+            self.assertEqual(command[:4], ['docker', 'compose', '--project-directory', str(self.root / 'deploy')])
+            self.assertIn('showcase-agent', command)
+        self.assertIn('127.0.0.1:1455:1455', login)
+        self.assertIn('--login', login)
+        self.assertIn('--check', check)
+        self.assertEqual(self.internal_auth.read_text(), 'internal-pi-credential')
+        self.assertEqual(self.chat_auth.read_text(), 'internal-chat-credential')
+
+    def test_api_switch_replaces_invalid_key_and_reports_failed_acceptance(self):
+        agent.write_env(self.config, {'RELIQUARY_API_KEY': 'expired-key', 'RELIQUARY_API_KEY_ID': '4'})
+        keys = [{'id': 4, 'name': 'showcase-agent', 'status': 'active'},
+                {'id': 5, 'name': 'Reliquary Pi', 'status': 'active'},
+                {'id': 6, 'name': 'Reliquary Chat', 'status': 'active'}]
+        responses = [
+            io.BytesIO(json.dumps({'data': keys}).encode()),
+            urllib.error.HTTPError('http://127.0.0.1:18080/api/v1/space', 401, 'invalid key', {}, None),
+            io.BytesIO(b'{"data":{"id":7,"token":"replacement-key"}}'),
+            io.BytesIO(b'{"success":true}'),
+        ]
+        with mock.patch.object(agent.HTTP, 'open', side_effect=responses) as request, \
+             mock.patch.object(agent.subprocess, 'run', side_effect=[None, subprocess.CalledProcessError(1, ['check'])]) as run, \
+             mock.patch.dict(os.environ, {'RELIQUARY_SHOWCASE_MODEL_API_KEY': 'model-fixture-key'}), \
+             contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as error:
+            self.configure('--model-source', 'api', '--confirm-outflow', '--model-api', 'openai-responses',
+                           '--model-base-url', 'https://fixture.invalid/v1', '--model', 'fixture')
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn('验收失败', errors.getvalue())
+        self.assertEqual(run.call_count, 2)
+        self.assertNotIn('--login', str(run.call_args_list))
+        created, revoked = [call.args[0] for call in request.call_args_list[-2:]]
+        self.assertEqual(json.loads(created.data), {'name': 'showcase-agent'})
+        self.assertEqual((revoked.get_method(), revoked.full_url), ('DELETE', 'http://127.0.0.1:18080/api/v1/space/api-keys/4'))
+        values = agent.read_env(self.config)
+        self.assertEqual(values['RELIQUARY_API_KEY'], 'replacement-key')
+        self.assertEqual(values['MODEL_API_KEY'], 'model-fixture-key')
+        self.assertTrue(values['SHOWCASE_AGENT_SETUP_ID'])
 
 
 class AgentInstallationTests(unittest.TestCase):

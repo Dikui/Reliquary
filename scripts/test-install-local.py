@@ -56,6 +56,24 @@ class InstallationTests(unittest.TestCase):
                     startup.main(False)
                 command.assert_not_called()
 
+    def test_startup_counts_the_healthy_unconfigured_showcase_agent_as_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deploy = root / 'deploy'
+            deploy.mkdir()
+            (deploy / '.env').touch()
+            services = {name: {} for name in ('app', 'frontend', 'postgres', 'redis', 'neo4j',
+                                               'showcase', 'showcase-agent')}
+            for name, target in (('app', 8080), ('frontend', 80), ('showcase', 80)):
+                services[name]['ports'] = [{'target': target, 'published': str(target)}]
+            rows = [{'Service': name, 'Health': 'healthy', 'State': 'running'} for name in services]
+            with mock.patch.object(startup, 'ROOT', root), mock.patch.object(startup, 'DEPLOY', deploy), \
+                 mock.patch.object(startup, 'run', side_effect=['26', json.dumps({'services': services}),
+                                                               json.dumps(rows)]) as command, \
+                 mock.patch.object(startup, 'reachable', return_value=True):
+                startup.main(False)
+            self.assertEqual(command.call_count, 3)
+
     def test_existing_credentials_become_independent_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / '中文 Library'
@@ -122,7 +140,8 @@ class CustomerPiInstallationTests(unittest.TestCase):
         (root / 'deploy/.env').write_text('COMPOSE_PROJECT_NAME=customer\nAPP_PORT=18080\n')
         (root / 'deploy/customer-install.json').write_text('{"status":"prepared"}')
         (root / 'deploy/docker-compose.yml').write_text(json.dumps({
-            'services': {'app': {}, 'frontend': {}}, 'networks': {'Reliquary-network': {}}}))
+            'services': {'app': {}, 'frontend': {}, 'showcase': {}, 'showcase-agent': {}},
+            'networks': {'Reliquary-network': {}}}))
         return root
 
     def install(self, root, answers=(), interactive=True, failure=None):
@@ -229,7 +248,11 @@ class CustomerPiInstallationTests(unittest.TestCase):
             self.install(root, interactive=False)
             calls = [call.args[0] for call in self.commands.call_args_list]
             self.assertIn('build', calls[0])
+            self.assertEqual(calls[0][-4:], ['app', 'frontend', 'showcase', 'showcase-agent'])
             self.assertEqual(calls[1][4:], ['up', '-d', '--no-build', '--pull', 'never', '--wait'])
+            services = json.loads((root / 'deploy/docker-compose.yml').read_text())['services']
+            self.assertTrue(services['showcase-agent']['image'].startswith('reliquary-showcase-agent:'))
+            self.assertFalse((root / 'deploy/showcase-agent.env').exists())
             self.assertFalse((root / 'deploy/.maintenance-restore.json').exists())
 
 
@@ -265,7 +288,8 @@ class CustomerDataInstallationTests(unittest.TestCase):
                 (historical / 'VERSION').write_text('0.16.5')
                 (historical / 'frontend').mkdir()
             if '--format' in args:
-                return json.dumps({'services': {'app': {}, 'frontend': {}}, 'name': 'customer'})
+                return json.dumps({'services': {'app': {}, 'frontend': {}, 'showcase': {}, 'showcase-agent': {}},
+                                   'name': 'customer'})
             return ''
 
         def docker(args, **kwargs):
@@ -273,6 +297,9 @@ class CustomerDataInstallationTests(unittest.TestCase):
                 self.nonempty = True
                 return subprocess.CompletedProcess(args, 0, b'', b'')
             self.assertIn('build', args)
+            build = json.loads(Path(args[args.index('build') - 1]).read_text())['services']
+            self.assertEqual(build['showcase-agent']['build']['context'], str(installer.SOURCE / 'agents'))
+            self.assertEqual(build['showcase-agent']['build']['dockerfile'], 'showcase/Dockerfile')
             self.events.append(('build', kwargs['cwd']))
 
         def compose(*args):

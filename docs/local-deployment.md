@@ -5,7 +5,7 @@
 ```text
 ~/Project/Reliquary/ Git 源码，仅更新、构建和登记发布源码时需要
 ~/Reliquary/
-├── deploy/          .env、运行用 Compose、config/、维护工具
+├── deploy/          .env、运行用 Compose、config/、维护工具、showcase-agent.env（配置助手后生成）
 ├── scripts/         登录后启动脚本、agent-local.py、pi（Pi 配置时生成）
 ├── agents/
 │   ├── pi/          config.json、pi.env（本地 Pi 配置时生成）
@@ -48,10 +48,11 @@ python3 scripts/install-local.py --install --root "$HOME/Reliquary"
 安装依次执行以下操作。
 
 1. 校验新的运行目录和未被占用的 Compose 项目名，生成随机数据库密码及加密密钥。
-2. 构建 Go 后端和 Vue 网页。Docker 下载 Go、Node 和数据库基础镜像，宿主机无需安装 Go 或 Node。
-3. 启动 PostgreSQL、Redis、Neo4j、后端和网页，等待健康检查。数据库迁移只作用于本次安装的独立数据库。
+2. 构建 Go 后端、管理端、货架展示页和展示页对话助手镜像。Docker 下载 Go、Node 和数据库基础镜像，宿主机无需安装 Go 或 Node。
+3. 启动 PostgreSQL、Redis、Neo4j、后端、两个网页和展示页对话助手，等待健康检查。数据库迁移只作用于本次安装的独立数据库。
 4. 打开本机网页，客户创建资料库。资料库本体到此安装完成。
 5. 显示本地 Pi 的数据外流说明，询问是否配置，默认选择是；可跳过。非交互运行或跳过时打印 `pi-configure` 命令。Pi 配置失败不影响已完成的本体安装。
+6. 客户需要展示页对话时，按下文配置并验收。助手服务随本体启动，展示页在验收通过后显示对话入口。[展示页对话助手](#配置展示页对话助手)
 
 ### 推荐：配置本地 Pi
 
@@ -137,7 +138,7 @@ macOS 登录后自动恢复可按下节注册，已启用的 Agent 会随基础�
    cd ~/Project/Reliquary
    ./scripts/build-frontend-dist.sh
    RELIQUARY_COMMIT="$(git rev-parse HEAD)" \
-     docker compose --env-file "$HOME/Reliquary/deploy/.env" build app frontend showcase
+     docker compose --env-file "$HOME/Reliquary/deploy/.env" build app frontend showcase showcase-agent
    cd "$HOME/Reliquary/deploy"
    ./reliquary-admin check-deployment
    docker compose up -d --wait postgres redis neo4j
@@ -155,7 +156,7 @@ macOS 登录后自动恢复可按下节注册，已启用的 Agent 会随基础�
      --root "$HOME/Reliquary" --install-autostart --ollama
    ```
 
-   任务每分钟检查一次；Docker 尚未启动时，`orbstack` context 使用 `orb start` 启动 OrbStack 引擎，其他 context 保留打开 Docker Desktop 的行为。启动引擎后等待下次检查恢复服务。缺少服务时使用已有镜像恢复五个容器。启用 `--ollama` 时也检查并打开 Ollama。脚本不更新源码、下载模型或构建镜像。启动日志位于 `logs/`。
+   任务每分钟检查一次。Docker 尚未启动时，`orbstack` context 使用 `orb start` 启动 OrbStack 引擎，其他 context 保留打开 Docker Desktop 的行为。启动引擎后等待下次检查使用已有镜像恢复 Compose 服务，包括已安装的展示页和对话助手。启用 `--ollama` 时也检查并打开 Ollama。启动日志位于 `logs/`。
 
    注册时将当前 Docker context 固定为 LaunchAgent 的 `DOCKER_CONTEXT`，后续 `docker context use` 不会改变该任务。直接运行脚本时优先使用 `DOCKER_CONTEXT`，未设置时读取 `docker context show`。迁移至 OrbStack 后，须将任务中的 `DOCKER_CONTEXT` 更新为 `orbstack` 并重新加载；同时将源码的 `scripts/startup-local.py` 同步到运行目录的 `scripts/startup.py`，仅更新源码不会更新已安装的副本。
 
@@ -182,7 +183,7 @@ python3 scripts/install-local.py --update --root "$HOME/Reliquary"
 
 更新汇总会列出运行配置变化。新增环境变量有可用的非机密默认值时补入 `deploy/.env`。已知可在本机生成的机密变量使用随机值，其他凭据需按升级说明填写。客户已有值保留，模板删除的键和变更的默认值只在汇总中列出。
 
-运行 Compose 与已部署版本的生成结果一致时，脚本会从新模板生成配置并保留现有镜像引用。新增货架展示服务可随运行配置一并应用。其他基础服务、网络、端口、应用挂载或依赖发生变化时需人工核对。源码 `config/` 中发生变化的文件按旧版本内容核对后更新，运行提示词目录由客户管理。遇到自定义 Compose 覆盖、同一文件的客户改动或无法自动生成的机密变量，脚本会在切换服务前停止。需人工合并时，先核对升级说明及生效配置，再按下文的手动发布流程应用与验证。自动变更前的旧文件保存在运行目录 `.maintenance-schedule/runtime-config-*`，基础服务更新失败时恢复旧文件。
+运行 Compose 与已部署版本的生成结果一致时，脚本会从新模板生成配置并保留现有镜像引用。新增货架展示页、对话助手及其独立数据卷可随运行配置一并应用。其他基础服务、网络、端口、应用挂载或依赖发生变化时需人工核对。源码 `config/` 中发生变化的文件按旧版本内容核对后更新，运行提示词目录由客户管理。遇到自定义 Compose 覆盖、同一文件的客户改动或无法自动生成的机密变量，脚本会在切换服务前停止。需人工合并时，先核对升级说明及生效配置，再按下文的手动发布流程应用与验证。自动变更前的旧文件保存在运行目录 `.maintenance-schedule/runtime-config-*`，基础服务更新失败时恢复旧文件。
 
 有版本说明时，命令打印当前运行版本之后、目标版本及之前的对应章节，停止时也会显示。根据说明完成所需人工操作和验证。源码有未提交改动、登记路径不符或后端基准不可确认时先修正基准。[升级说明](upgrade-notes.md)
 
@@ -192,11 +193,43 @@ python3 scripts/install-local.py --update --root "$HOME/Reliquary"
 
 货架展示页随基础服务一起部署。默认访问 `http://127.0.0.1:8081`，管理端仍使用 80 端口。需要改展示页端口时，在运行目录的 `deploy/.env` 设置 `SHOWCASE_PORT`。首次安装可通过 `--env-file` 提供该值。Compose 将展示页端口绑定在 `127.0.0.1`。
 
-在同一份 `deploy/.env` 设置 `RELIQUARY_SHOWCASE_LIBRARY` 可指定展示库，值为开启货架的库 ID 或目录名。已有部署修改该值后，按手动发布流程重建 app 使其生效。留空时，后端自动选择唯一开启货架的库。没有符合条件的库或存在多个候选库时，页面会提示配置问题。
+在 `deploy/.env` 设置 `RELIQUARY_SHOWCASE_LIBRARY` 可指定展示库，值为开启货架的库 ID 或目录名。已有部署修改该值后，从 `deploy/` 运行 `docker compose up -d --no-build --wait app showcase-agent`。留空时，展示页和对话助手选择唯一开启货架的库。没有符合条件的库或存在多个候选库时，页面会提示配置问题。
 
-展示页的 nginx 只向 app 转发 `GET /api/v1/showcase/shelf`。`POST /api/v1/showcase/shelf` 返回 405，其他 `/api/`、`/mcp` 和 `/files` 路径返回 404。诊断启动问题可在运行目录执行 `docker compose ps showcase` 和 `docker compose logs --tail 100 showcase`。
+展示页的 nginx 将 `GET /api/v1/showcase/shelf` 转给 app，将 `POST /api/v1/showcase/chat` 和 `GET /api/v1/showcase/chat/status` 转给助手。其他 `/api/`、`/mcp` 和 `/files` 路径返回 404。
 
-由安装脚本生成且未自定义的运行 Compose 可通过客户一键更新或 `deploy-local.py` 加入展示页。需要人工合并时，先用 `./scripts/build-images.sh --showcase` 构建展示镜像，再把源码 Compose 中的 `showcase` 服务合并到运行 Compose，引用已构建的本地镜像并移除 `build` 配置，设置 `pull_policy: never`。按手动发布流程核对后，在运行目录执行 `docker compose up -d --no-build --wait showcase`。
+由安装脚本生成且未自定义的运行 Compose 可通过客户一键更新或 `deploy-local.py` 加入展示页和助手。需要人工合并时，从源码用 `docker compose --env-file "$HOME/Reliquary/deploy/.env" build showcase showcase-agent` 构建镜像，将 `showcase`、`showcase-agent` 及 `showcase-agent-data` 数据卷合并到运行 Compose。两个服务引用已构建的镜像，移除 `build`，设置 `pull_policy: never`。从 `deploy/` 执行 `docker compose up -d --no-build --wait showcase showcase-agent`。
+
+### 配置展示页对话助手
+
+配置前向客户说明并取得同意。访客问题、裁剪后的货架数据和页面内的历史轮次会逐轮发送给所选模型服务商。客户需确认展示库中的型号、销售状态、备注及资料缺项适合对外。助手使用全权限的专用 Reliquary API Key，通过代码限制为当前展示库的三个只读货架工具。[ADR 0031](adr/0031-showcase-chat-agent.md)
+
+~~~sh
+python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure
+~~~
+
+手动准备运行目录时，可从源码执行 `python3 scripts/agent-local.py showcase-configure --root "$HOME/Reliquary"`。默认使用 ChatGPT 订阅。在部署电脑的浏览器打开终端给出的授权页，登录为助手准备的独立账号，由浏览器返回 `http://localhost:1455/auth/callback`。重新登录用同一命令再次选 ChatGPT。要切换到 API，选择客户 API 并填写协议、根地址、支持工具调用的模型名、密钥和上下文限制。使用脚本传参时须提供 `--confirm-outflow`。
+
+~~~sh
+python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure --model-source chatgpt --confirm-outflow
+
+# 从客户终端或私有文件预先设置 RELIQUARY_SHOWCASE_MODEL_API_KEY。
+python3 "$HOME/Reliquary/scripts/agent-local.py" showcase-configure --confirm-outflow \
+  --model-source api --model-api openai-responses --model-base-url https://api.openai.com/v1 --model 模型名称 \
+  --context-window 128000 --max-tokens 8192
+~~~
+
+命令会复用仍有效的助手 Key，失效时创建新 Key 并吊销原 Key。可在「设置 → API 集成」按名称 `showcase-agent` 单独吊销。主动轮换时在上述配置命令加 `--rotate-key`。轮换后终端会用新 Key 重新验收。`deploy/showcase-agent.env` 与助手数据卷中的 `auth.json` 权限为 `0600`。备份包省略这两处配置和凭据，恢复后重新运行配置命令。
+
+验收先检查助手的 status 处理，再让模型用固定问题查询一个当前型号。成功时终端打印货架工具回答，展示页显示入口。验收失败时按终端原因修复模型、网络、订阅额度或展示库配置，再重跑命令。ChatGPT 回调失败时检查授权是否在部署电脑上完成、1455 端口是否被另一登录进程占用。
+
+~~~sh
+cd "$HOME/Reliquary/deploy"
+docker compose ps showcase showcase-agent
+docker compose logs --tail 100 showcase-agent
+curl -i http://127.0.0.1:8081/api/v1/showcase/chat/status  # 8081 换成实际 SHOWCASE_PORT
+~~~
+
+`{"ready":true}` 表示可用。未就绪时响应中的 `reason` 提供原因。若展示页返回代理错误，检查 `docker compose logs --tail 100 showcase`。
 
 ## 日常维护与升级
 
@@ -230,18 +263,18 @@ docker compose stop
 ```sh
 python3 scripts/deploy-local.py --dry-run  # 只读查看选定服务和运行配置变更
 python3 scripts/deploy-local.py            # 按改动范围更新
-python3 scripts/deploy-local.py --all      # 手动全量构建、更新后端、管理端和展示页
+python3 scripts/deploy-local.py --all      # 构建并更新全部应用服务
 ```
 
 入口从源码根目录的 `.deploy.env` 读取 `RELIQUARY_DEPLOY_DIR`；在新 worktree 中需创建该本机文件，也可传 `--deploy-dir /实际运行目录/deploy`。源码有未提交改动时拒绝部署，确保镜像与登记的提交一致。
 
-脚本分别比较 app、frontend、showcase 已部署的提交与当前提交。普通 Go 文件只更新后端，普通 `frontend/` 文件只更新管理端，`showcase/` 下的业务代码、资源和容器配置只更新展示页。`frontend/src/api/` 变化更新后端和管理端，`internal/handler/`、`internal/router/` 和未知路径保守选择所有应用服务。仅提示词模板（`config/prompt_templates/`）、文档、测试、CI 或代理规则变化时跳过构建。三个服务的部署基准各自保存并绑定镜像 ID。管理端缺少有效基准时选择全量，展示页缺少有效基准时重建展示镜像，后端基准无法确认时拒绝更新，避免漏过数据库迁移检查。
+脚本分别比较 app、frontend、showcase、showcase-agent 已部署的提交与当前提交。普通 Go 文件只更新后端，普通 `frontend/` 文件只更新管理端，`showcase/` 下的业务代码、资源和容器配置只更新展示页。`agents/showcase/` 和助手镜像使用的共享代码变更只更新助手。`frontend/src/api/` 变化更新后端和管理端，`internal/handler/`、`internal/router/` 和未知路径保守选择所有应用服务。仅提示词模板（`config/prompt_templates/`）、文档、测试、CI 或代理规则变化时跳过构建。各服务的部署基准绑定自己的镜像 ID。管理端缺少有效基准时选择全量，展示页或助手缺少有效基准时重建相应镜像，后端基准无法确认时拒绝更新，避免漏过数据库迁移检查。
 
 普通更新复用前端依赖；`package.json`、锁文件、`.npmrc` 或 Node 版本、平台变化时重新执行 `npm ci`。首次启用复用时也会执行一次干净安装，指纹保存在 `node_modules/.reliquary-deps`。单独调用 `./scripts/build-frontend-dist.sh` 以及手动 `--all` 仍执行干净安装。Go 镜像构建保留模块下载与编译缓存，全量构建也可复用有效的 Docker 缓存。
 
 所有选定镜像构建成功后才切换运行镜像。运行目录只维护一个 `.maintenance-schedule/local-deploy.images.json` 入口，并保留原有 Compose 覆盖配置；重复更新不会追加同名入口。只重建选定容器，等待健康检查、验证前端代理链路并核对实际镜像，不重启 PostgreSQL、Redis 和 Neo4j。后端单独更新时重载 Nginx，刷新后端地址。后端更新后登记源码；管理端或展示页单独更新先核对已有源码材料，保留材料并跳过重复归档。部署与已安装的启动恢复、备份共用锁。更新失败时恢复原配置、维护工具和原容器；若恢复也失败，命令返回错误，须修复后再使用。
 
-`--all` 表示全量更新三个应用服务，不负责首次安装或数据库迁移。快速部署的运行覆盖配置将 `AUTO_MIGRATE` 设为 `false`，避免启动时执行迁移。发现 `migrations/` 变化时，任何模式均停止并提示执行显式升级流程。升级默认不备份，只有明确选择 `upgrade --backup` 才创建升级前备份。首次安装仍按前文执行。脚本不清理历史镜像和备份。
+`--all` 更新全部应用服务。快速部署的运行覆盖配置将 `AUTO_MIGRATE` 设为 `false`，避免启动时执行迁移。发现 `migrations/` 变化时，任何模式均停止并提示执行显式升级流程。升级默认不备份，只有明确选择 `upgrade --backup` 才创建升级前备份。首次安装仍按前文执行。
 
 `deploy-local.py` 按[已有安装更新](#已有安装更新)的规则，在构建前同步 `.env.example`、`docker-compose.yml` 和 `config/`（不含 `prompt_templates/`）的变更。运行 Compose 与已部署版本的渲染结果一致时，脚本可重新生成 Compose，并把新增的货架展示服务纳入部署计划。待同步的运行文件与基准不一致、自定义 `COMPOSE_FILE` 覆盖或不支持自动同步的基础服务及挂载等变更会提示人工合并。写入前在 `.maintenance-schedule/runtime-config-*` 保存原配置，更新失败时恢复原文件。`--dry-run` 执行相同的配置核对，预览待更新的服务、文件和环境变量变更，运行目录保持只读。
 
