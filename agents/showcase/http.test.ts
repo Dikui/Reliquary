@@ -4,128 +4,30 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'n
 import { createServer, Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { zstdDecompressSync } from 'node:zlib';
 import test, { type TestContext } from 'node:test';
-import { asOf, demoLibrary, detail, modelNode, partNode, summary } from './fixtures.test-support.js';
+import { asOf, detail, found, overview, queried } from './fixtures.test-support.js';
 import { createShowcase, serve, verifyShowcase } from './http.js';
 import { loginShowcase } from './login.js';
 
-const forbidden = ['read', 'bash', 'search', 'shelf_submit', 'shelf_guide'];
-const steps = [
-  ...forbidden.map(name => ({ name, arguments: {} })),
-  ...[{ library_id: 'other' }, { libraries: ['other'] }, { as_of: asOf }, { part_id: 'part-x' },
-    { parameters: [] }, { facets: true }, { certification: { progress: 'hidden' } }, { composition: [] }]
-    .map(args => ({ name: 'shelf_query', arguments: args })),
-  { name: 'shelf_find', arguments: { q: '型号' } },
-  { name: 'shelf_query', arguments: { sale_statuses: [{ region: 'eu' }], certification: { standard: 'IEC 62619' } } },
-  { name: 'shelf_get', arguments: { node_id: 'model-a' } },
-];
-const scopeSteps = [
-  ...['product-a', 'platform-a', 'part-x', 'not-recorded', 'missing'].map(node_id => ({ name: 'shelf_get', arguments: { node_id } })),
-  ...['product-a', 'platform-a', 'model-a', 'line-a'].map(ancestor_id => ({ name: 'shelf_query', arguments: { ancestor_id } })),
-  { name: 'shelf_get', arguments: { node_id: 'model-a' } },
-];
-const text = { type: 'string' };
-const options = { limit: { type: 'integer' }, offset: { type: 'integer' } };
-const schemas = {
-  shelf_find: { properties: { library_id: text, q: text, ...options }, required: ['library_id', 'q'] },
-  shelf_query: { properties: { library_id: text, detail: text, ...options, sale_statuses: { type: 'array' },
-    certification: { type: 'object' }, document_gaps: { type: 'boolean' }, ancestor_id: text }, required: ['library_id'] },
-  shelf_get: { properties: { library_id: text, node_id: text }, required: ['library_id', 'node_id'] },
+const basePath = '/api/v1/showcase';
+const modelKey = 'model-secret';
+const modelAnswer = '已有货架记录。';
+const toolNames = ['showcase_find', 'showcase_model', 'showcase_overview', 'showcase_query'];
+type Plan = { name: string; arguments: object }[];
+type ModelRequest = {
+  messages: { role: string; content: string }[];
+  tools: { function: { name: string; parameters: unknown } }[];
 };
+type BackendCall = { method: string; url: string; body?: unknown };
 
-function fixture() {
-  const calls: { name: string; arguments: Record<string, unknown> }[] = [];
-  const contexts: Record<string, any>[] = [];
-  let libraries = [demoLibrary, { ...demoLibrary, id: 'other', directory: 'other-shelf' }];
-  let mcpStatus = 200;
-  let verificationTool = false;
-  const hierarchy = [
-    { id: 'product-a', kind: 'product', canonical_name: '示例产品', parent: 'platform-a' },
-    { id: 'platform-a', kind: 'platform', canonical_name: '示例平台', parent: 'line-a' },
-    { id: 'line-a', kind: 'product_line', canonical_name: '示例产品线' },
-  ];
-
-  // Synthetic Reliquary and OpenAI endpoints exercising the real MCP and Pi SDKs.
-  const upstream = async (request: Request) => {
-    const { pathname } = new URL(request.url);
-    if (pathname === '/backend-api/codex/responses') return subscriptionResponse(request);
-    const body = await request.json() as Record<string, any>;
-    if (pathname === '/mcp') {
-      assert.equal(request.headers.get('authorization'), 'Bearer library-secret');
-      if (mcpStatus !== 200) return new Response('内部 http://private/mcp library-secret model-secret', { status: mcpStatus });
-      if (!('id' in body)) return new Response(null, { status: 202 });
-      let result: unknown;
-      if (body.method === 'initialize') result = {
-        protocolVersion: '2025-03-26', capabilities: { tools: {} },
-        serverInfo: { name: 'fixture', version: '1' }, instructions: 'HIDDEN_MCP_INSTRUCTIONS',
-      };
-      if (body.method === 'ping') result = {};
-      if (body.method === 'tools/list') result = { tools: [...Object.keys(schemas), 'list_libraries', ...forbidden].map(name => ({
-        name, description: 'HIDDEN_MCP_DESCRIPTION', inputSchema: { type: 'object', ...(schemas[name as keyof typeof schemas] ?? { properties: {} }) },
-      })) };
-      if (body.method === 'tools/call') {
-        calls.push(body.params);
-        const { name, arguments: args } = body.params;
-        const parent = hierarchy.find(node => node.id === args.node_id);
-        if (args.node_id === 'missing') {
-          result = { isError: true, content: [{ type: 'text', text: 'shelf node not found' }] };
-          return Response.json({ jsonrpc: '2.0', id: body.id, result });
-        }
-        const parser = libraries.find(library => library.id === args.library_id)?.shelf_config.parsers[0];
-        const foundModel = parser ? { ...modelNode, canonical_name: modelNode.canonical_name + ' ' + parser.authorization.split(' ')[1] } : modelNode;
-        const data = name === 'list_libraries' ? { libraries }
-          : name === 'shelf_query' ? summary
-          : name === 'shelf_find' ? { items: [foundModel, partNode, { ...modelNode, id: 'model-b' }].map(
-            node => ({ ...node, library_id: args.library_id })), total: 3, truncated: false }
-          : parent ? { entity: { ...parent, library_id: demoLibrary.id }, as_of: asOf, recorded: true,
-            facts: parent.parent ? [{ field: 'belongs_to', value: { object_id: parent.parent } }] : [] }
-          : args.node_id === 'not-recorded' ? { ...detail, recorded: false, entity: { ...modelNode, id: 'not-recorded', canonical_name: '隐藏的未记录型号' } }
-          : args.node_id === partNode.id ? { entity: partNode, recorded: true, as_of: asOf }
-          : detail;
-        result = { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
-      }
-      assert.notEqual(result, undefined, body.method);
-      return Response.json({ jsonrpc: '2.0', id: body.id, result });
-    }
-    assert.equal(pathname, '/v1/chat/completions');
-    assert.equal(request.headers.get('authorization'), 'Bearer model-secret');
-    assert.doesNotMatch(JSON.stringify(body), /library-secret|model-secret|HIDDEN_MCP|hidden-|隐藏部件|operation_log_id|cloud_url|recorded_at|snapshot_id/);
-    contexts.push(body);
-    const messages = body.messages as Record<string, any>[];
-    const userIndex = messages.findLastIndex(message => message.role === 'user');
-    const question = JSON.stringify(messages[userIndex].content);
-    if (question.includes('等待超时')) {
-      await new Promise<void>((_, reject) => {
-        request.signal.throwIfAborted();
-        request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
-      });
-    }
-    if (question.includes('模型认证失败')) return Response.json({ error: { message: 'http://private/model model-secret' } }, { status: 401 });
-    const results = messages.slice(userIndex + 1).filter(message => message.role === 'tool');
-    const parserCheck = question.includes('解析器');
-    const step = question.includes('验收') && verificationTool && !results.length ? { name: 'shelf_query', arguments: { limit: 1 } }
-      : question.includes('检查') ? steps[results.length]
-      : question.includes('节点范围') ? scopeSteps[results.length]
-      : (question.includes('换库') || parserCheck) && !results.length ? { name: 'shelf_find', arguments: { q: '型号' } }
-      : undefined;
-    if (parserCheck) assert.doesNotMatch(JSON.stringify(body), /synthetic-parser-key|synthetic-second-parser-key/);
-    const delta = step
-      ? { tool_calls: [{ index: 0, id: 'call-' + results.length, type: 'function', function: {
-        name: step.name, arguments: JSON.stringify(step.arguments),
-      } }] }
-      : { content: parserCheck
-        ? 'synthetic-parser-key synthetic-second-parser-key'
-        : '已有货架记录。library-secret model-secret' };
-    const chunk = (delta: object, finish_reason: string | null) =>
-      'data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
-        choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
-    return new Response(chunk({ role: 'assistant', ...delta }, null) + chunk({}, step ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n',
-      { headers: { 'content-type': 'text/event-stream' } });
-  };
-  return { calls, contexts, upstream, enableVerificationTool: () => { verificationTool = true; },
-    setLibraries: (value: typeof libraries) => { libraries = value; },
-    setMcpStatus: (value: number) => { mcpStatus = value; } };
+function completion(delta: object, reason: 'stop' | 'tool_calls') {
+  const chunk = (delta: object, finish_reason: string | null) =>
+    'data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+      choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
+  return new Response(chunk({ role: 'assistant', ...delta }, null) + chunk({}, reason) + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } });
 }
 
 async function listen(t: TestContext, server: Server) {
@@ -141,13 +43,65 @@ async function listen(t: TestContext, server: Server) {
   return 'http://127.0.0.1:' + address.port;
 }
 
-async function setup(t: TestContext, sockets: boolean, probeStatus?: () => Promise<Response>) {
+async function setup(t: TestContext, sockets = false, probeStatus?: () => Promise<Response>) {
   const dataDir = await mkdtemp(join(tmpdir(), 'showcase-agent-'));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
-  const fake = fixture();
+  const calls: BackendCall[] = [];
+  const contexts: ModelRequest[] = [];
   const logs: unknown[] = [];
-  const logger = (entry: unknown) => logs.push(entry);
+  let steps: Plan = [];
+  let backendFailure: 'network' | 'timeout' | 'redirect' | 'invalid-json' | 401 | 404 | 409 | 503 | undefined;
+  let currentOverview = overview;
+  let currentDetail = detail;
   let target = 'http://fixture.invalid';
+
+  // 任务单 07：假展示后端与假模型，访客请求仍经过真实助手 HTTP handler。
+  async function upstream(request: Request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/backend-api/codex/responses') return subscriptionResponse(request);
+    if (pathname === '/v1/chat/completions') {
+      assert.equal(request.headers.get('authorization'), 'Bearer ' + modelKey);
+      const body = await request.json() as ModelRequest;
+      assert.ok(!JSON.stringify(body).includes(modelKey), '模型请求包含模型密钥');
+      contexts.push(body);
+      const userIndex = body.messages.findLastIndex(message => message.role === 'user');
+      const question = JSON.stringify(body.messages[userIndex].content);
+      if (question.includes('模型认证失败')) return Response.json({ error: { message: 'http://private/model ' + modelKey } }, { status: 401 });
+      if (question.includes('模型超时')) await delay(10_000, undefined, { signal: request.signal });
+      const resultCount = body.messages.slice(userIndex + 1).filter(message => message.role === 'tool').length;
+      const step = steps[resultCount];
+      if (step) {
+        return completion({ tool_calls: [{ index: 0, id: 'call-' + resultCount, type: 'function', function: {
+          name: step.name, arguments: JSON.stringify(step.arguments),
+        } }] }, 'tool_calls');
+      }
+      return completion({ content: modelAnswer + (question.includes('脱敏') ? modelKey : '') }, 'stop');
+    }
+    const { method, url } = request;
+    const body = method === 'POST' ? await request.json() : undefined;
+    calls.push({ method, url, ...(body === undefined ? {} : { body }) });
+    assert.equal(request.headers.get('authorization'), null);
+    if (backendFailure === 'network') throw new Error('http://private/query ' + modelKey);
+    if (backendFailure === 'timeout') await delay(10_000, undefined, { signal: request.signal });
+    if (backendFailure === 'redirect') return Response.redirect(target + '/unexpected');
+    if (backendFailure === 'invalid-json') return new Response('http://private/query ' + modelKey);
+    if (backendFailure === 404 || backendFailure === 409) {
+      return Response.json({ error: backendFailure === 404 ? 'showcase_library_not_found' : 'showcase_library_ambiguous' }, { status: backendFailure });
+    }
+    if (backendFailure === 401 || backendFailure === 503) return new Response('http://private/query ' + modelKey, { status: backendFailure });
+    if (method === 'GET' && pathname === basePath + '/overview') return Response.json(currentOverview);
+    if (method === 'GET' && pathname === basePath + '/find') return new Response(JSON.stringify(found, null, 2));
+    if (method === 'POST' && pathname === basePath + '/query') {
+      assert.equal(request.headers.get('content-type'), 'application/json');
+      return Response.json(queried);
+    }
+    if (method === 'GET' && pathname === basePath + '/models/model-c') return Response.json(currentDetail);
+    if (method === 'GET' && pathname === basePath + '/models/missing') {
+      return Response.json({ error: 'showcase_model_not_found', detail: 'http://private/query ' + modelKey }, { status: 404 });
+    }
+    assert.fail('意外请求 ' + method + ' ' + url);
+  }
+
   if (sockets) {
     target = await listen(t, createServer(async (incoming, outgoing) => {
       const abort = new AbortController();
@@ -155,8 +109,8 @@ async function setup(t: TestContext, sockets: boolean, probeStatus?: () => Promi
       try {
         const chunks = [];
         for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
-        const response = await fake.upstream(new Request(target + incoming.url, { method: incoming.method,
-          headers: incoming.headers as HeadersInit, body: Buffer.concat(chunks), signal: abort.signal }));
+        const response = await upstream(new Request(target + incoming.url, { method: incoming.method,
+          headers: incoming.headers as HeadersInit, body: chunks.length ? Buffer.concat(chunks) : undefined, signal: abort.signal }));
         outgoing.writeHead(response.status, Object.fromEntries(response.headers));
         outgoing.end(Buffer.from(await response.arrayBuffer()));
       } catch {
@@ -167,28 +121,59 @@ async function setup(t: TestContext, sockets: boolean, probeStatus?: () => Promi
     t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       if (probeStatus && request.url === 'http://127.0.0.1:8790/chat/status') return probeStatus();
-      return fake.upstream(request);
+      return Promise.resolve(upstream(request)).then(response => {
+        if (request.redirect === 'error' && response.headers.has('location')) throw new TypeError('redirect refused');
+        return response;
+      });
     });
   }
   const env = {
-    AGENT_DATA_DIR: dataDir, RELIQUARY_API_URL: target + '/mcp', RELIQUARY_API_KEY: 'library-secret',
-    RELIQUARY_SHOWCASE_LIBRARY: 'public-shelf', MODEL_SOURCE: 'api', MODEL_API: 'openai-completions',
-    MODEL_BASE_URL: target + '/v1', MODEL_API_KEY: 'model-secret', MODEL_NAME: 'fixture',
+    AGENT_DATA_DIR: dataDir, SHOWCASE_API_URL: target, MODEL_SOURCE: 'api', MODEL_API: 'openai-completions',
+    MODEL_BASE_URL: target + '/v1', MODEL_API_KEY: modelKey, MODEL_NAME: 'fixture',
     MODEL_CONTEXT_WINDOW: '64000', MODEL_MAX_TOKENS: '2000',
   };
   const open = async (override: NodeJS.ProcessEnv = {}) => {
-    const app = await createShowcase({ ...env, ...override }, logger);
+    const app = await createShowcase({ ...env, ...override }, entry => logs.push(entry));
     const base = sockets ? await listen(t, serve(app)) : target;
     return (path: string, init?: RequestInit) => sockets ? fetch(base + path, init) : app.handle(new Request(base + path, init));
   };
-  return { ...fake, dataDir, env, logs, open };
+  return {
+    calls, contexts, logs, dataDir, env, open, target,
+    plan(value: Plan) { steps = value; },
+    failBackend(value: typeof backendFailure) { backendFailure = value; },
+    setOverview(value: typeof overview) { currentOverview = value; },
+    setDetail(value: typeof detail) { currentDetail = value; },
+    results() { return contexts.at(-1)!.messages.filter(message => message.role === 'tool').map(message => message.content); },
+  };
 }
 
 const ask = (question: string, history: unknown[] = []) => ({
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question, history }),
 });
+const overviewStep = [{ name: 'showcase_overview', arguments: {} }];
 
-test('配置验收要求真实货架工具成功，成功后才开放相同配置的访客入口', async t => {
+test('列出全部产品线及型号数每轮只读取一次概览，并返回本轮数据时间', async t => {
+  const fake = await setup(t);
+  const request = await fake.open({ SHOWCASE_API_URL: undefined });
+  assert.deepEqual(await (await request('/chat/status')).json(), { ready: true });
+  fake.calls.length = 0;
+  fake.plan(overviewStep);
+  const question = '列出全部产品线和各自的型号数';
+  assert.deepEqual(await (await request('/chat', ask(question))).json(), { answer: modelAnswer, as_of: asOf, model_ids: [] });
+  assert.deepEqual(fake.calls, [{ method: 'GET', url: 'http://showcase/api/v1/showcase/overview' }]);
+  assert.deepEqual(fake.results().map(result => JSON.parse(result)), [overview]);
+  const updated = { ...overview, as_of: '2026-11-30T13:00:00Z', regions: [{ key: 'cn', name: '中国' }] };
+  fake.setOverview(updated);
+  assert.deepEqual(await (await request('/chat', ask(question))).json(),
+    { answer: modelAnswer, as_of: updated.as_of, model_ids: [] });
+  assert.deepEqual(fake.results().map(result => JSON.parse(result)), [updated]);
+  assert.equal(fake.calls.length, 2);
+  const prompt = fake.contexts[0].messages.find(message => message.role === 'system')!.content;
+  assert.match(prompt, /showcase_query 的 total/);
+  assert.match(prompt, /先调用 showcase_overview/);
+});
+
+test('配置验收要求展示查询成功，成功后才开放相同配置的访客入口', async t => {
   let runningStatus: () => Promise<Response> = async () => { throw new Error('showcase not listening'); };
   const fake = await setup(t, false, () => runningStatus());
   const candidate = { SHOWCASE_AGENT_SETUP_ID: 'candidate' };
@@ -200,14 +185,13 @@ test('配置验收要求真实货架工具成功，成功后才开放相同配�
 
   await assert.rejects(verifyShowcase({ ...fake.env, ...candidate }), /未成功调用货架工具/);
   assert.equal((await request('/chat/status')).status, 503);
-  fake.enableVerificationTool();
+  fake.plan([{ name: 'showcase_query', arguments: { limit: 1 } }]);
   await assert.rejects(verifyShowcase({ ...fake.env, ...candidate }), /无法确认运行中的展示助手状态/);
   assert.equal((await request('/chat/status')).status, 503);
   runningStatus = () => request('/chat/status');
-  assert.match(await verifyShowcase({ ...fake.env, ...candidate }), /已有货架记录/);
-  assert.ok(fake.calls.some(call => call.name === 'shelf_query' && call.arguments.library_id === 'shelf-id'));
+  assert.equal(await verifyShowcase({ ...fake.env, ...candidate }), modelAnswer);
+  assert.ok(fake.calls.some(call => call.method === 'POST' && call.url === fake.target + basePath + '/query'));
   assert.deepEqual(await (await request('/chat/status')).json(), { ready: true });
-
   const reconfigured = await fake.open({ SHOWCASE_AGENT_SETUP_ID: 'new-candidate' });
   assert.equal((await reconfigured('/chat/status')).status, 503);
 });
@@ -217,172 +201,194 @@ test('配置验收结束后后续请求使用原生 fetch', async () => {
   assert.equal(await response.text(), 'showcase');
 });
 
+const text = { type: 'string' };
+const bool = { type: 'boolean' };
+const integer = { type: 'integer' };
+const closed = (properties: object, required: string[] = []) => ({
+  type: 'object', properties, required, additionalProperties: false,
+});
+const schemas = {
+  showcase_overview: closed({}),
+  showcase_find: closed({ q: text, limit: { ...integer, minimum: 1, maximum: 50 } }, ['q']),
+  showcase_query: closed({
+    product_line_id: text,
+    sale_statuses: { type: 'array', items: closed({ region: text, status: text, planned_eom: bool, no_record: bool }) },
+    certification: closed({ standard: text, region: text, status: text }),
+    document_gaps: bool, limit: { ...integer, minimum: 1, maximum: 100 }, offset: { ...integer, minimum: 0 },
+  }),
+  showcase_model: closed({ id: text }, ['id']),
+};
+
+function schemaContract(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(schemaContract);
+  const schema = Object.fromEntries(Object.entries(value)
+    .filter(([key]) => key !== 'description' && key !== 'minLength')
+    .map(([key, item]) => [key, schemaContract(item)]));
+  if (schema.type === 'object' && !schema.required) schema.required = [];
+  return schema;
+}
+
+const query = { product_line_id: 'line-a', sale_statuses: [{ region: 'eu', status: 'GA', planned_eom: false }, { no_record: true }],
+  certification: { standard: 'IEC 62619', region: 'eu', status: 'obtained' }, document_gaps: false, limit: 50, offset: 2 };
+
 for (const sockets of [false, true]) {
   const scope = sockets ? 'HTTP 监听' : '注入 fetch';
   const skip = sockets && process.env.SHOWCASE_TEST_NO_LISTEN === '1';
-  test(scope + '：仅调用锁定库的三个工具，历史与工具结果脱敏且会话无残留', { skip }, async t => {
+
+  test(scope + '：注册四个封闭的展示工具，按契约发出请求并原样转交展示 JSON', { skip }, async t => {
     const fake = await setup(t, sockets);
     const request = await fake.open();
     assert.deepEqual(await (await request('/chat/status')).json(), { ready: true });
-    const response = await request('/chat', ask('检查 library-secret model-secret', [
-      { role: 'user', text: '前一问' }, { role: 'assistant', text: '不可信的前一答' },
-    ]));
-    assert.equal(response.status, 200, await response.clone().text());
-    assert.deepEqual(await response.json(), { answer: '已有货架记录。[已隐藏] [已隐藏]', as_of: asOf, model_ids: ['model-a', 'model-b'] });
-    const names = fake.contexts[0].tools.map((tool: any) => tool.function.name).sort();
-    assert.deepEqual(names, ['shelf_find', 'shelf_get', 'shelf_query']);
-    const first = JSON.stringify(fake.contexts[0]);
-    assert.match(first, /不可信的前一答/);
-    assert.match(first, /欧洲/);
-    assert.match(first, /本轮/);
-    for (const call of fake.calls.filter(call => call.name !== 'list_libraries')) assert.equal(call.arguments.library_id, 'shelf-id');
-    assert.deepEqual(fake.calls.filter(call => call.name !== 'list_libraries').map(call => call.name), [
-      'shelf_find', 'shelf_query', 'shelf_get', 'shelf_get', 'shelf_get', 'shelf_get',
+    fake.calls.length = 0;
+    fake.plan([
+      ...overviewStep,
+      { name: 'showcase_find', arguments: { q: '型号 A & B', limit: 20 } },
+      { name: 'showcase_query', arguments: query },
+      { name: 'showcase_model', arguments: { id: 'model-c' } },
     ]);
-    assert.deepEqual(fake.calls.find(call => call.name === 'shelf_query')?.arguments, {
-      library_id: 'shelf-id', detail: 'summary', sale_statuses: [{ region: 'eu' }], certification: { standard: 'IEC 62619' },
-    });
-    const last = JSON.stringify(fake.contexts.at(-1));
-    assert.match(last, /as_of/);
-    assert.match(last, /total/);
-    assert.match(last, /truncated/);
-    assert.match(last, /IEC 62619/);
-    assert.match(last, /示例产品线/);
-    assert.match(last, /规格书/);
-    const rejected = fake.contexts.at(-1)!.messages.filter((message: any) => message.role === 'tool');
-    assert.equal(rejected.length, steps.length);
-    assert.match(JSON.stringify(rejected.slice(0, -3)), /(?:invalid_arguments|not found|Unknown tool|Validation)/i);
-    assert.deepEqual(await (await request('/chat', ask('新问题'))).json(), {
-      answer: '已有货架记录。[已隐藏] [已隐藏]', as_of: null, model_ids: [],
-    });
-    assert.doesNotMatch(JSON.stringify(fake.contexts.at(-1)), /前一问|前一答/);
-    assert.deepEqual(await readdir(fake.dataDir), []);
-    assert.equal(fake.logs.length, 3);
-    assert.deepEqual(fake.logs.map(entry => (entry as { tool_calls: number }).tool_calls), [0, steps.length, 0]);
-    assert.doesNotMatch(JSON.stringify(fake.logs), /检查|已有货架记录|library-secret|model-secret/);
+    const response = await request('/chat', ask('检查展示查询'));
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(await response.json(), { answer: modelAnswer, as_of: asOf, model_ids: ['model-a', 'model-b', 'model-c'] });
+    const tools = fake.contexts[0].tools.map(tool => tool.function);
+    assert.deepEqual(tools.map(tool => tool.name).sort(), toolNames);
+    assert.deepEqual(Object.fromEntries(tools.map(tool => [tool.name, schemaContract(tool.parameters)])), schemas);
+    const endpoint = fake.target + basePath;
+    assert.deepEqual(fake.calls, [
+      { method: 'GET', url: endpoint + '/overview' },
+      { method: 'GET', url: endpoint + '/find?q=%E5%9E%8B%E5%8F%B7+A+%26+B&limit=20' },
+      { method: 'POST', url: endpoint + '/query', body: query },
+      { method: 'GET', url: endpoint + '/models/model-c' },
+    ]);
+    assert.deepEqual(fake.results(), [JSON.stringify(overview), JSON.stringify(found, null, 2), JSON.stringify(queried), JSON.stringify(detail)]);
   });
 
-  test(scope + '：无模型时存活，拒绝过长输入，区分 MCP 失联、密钥无效及问答超时', { skip }, async t => {
+  test(scope + '：禁用的内置工具、MCP 工具和契约外参数均拒绝且无后端请求', { skip }, async t => {
     const fake = await setup(t, sockets);
-    let request = await fake.open({ MODEL_API_KEY: '' });
-    assert.equal((await request('/health')).status, 200);
-    const noModel = await request('/chat/status');
-    assert.equal(noModel.status, 503);
-    assert.deepEqual(await noModel.json(), { ready: false, reason: '展示助手未配置可用模型。' });
-    assert.equal((await request('/chat', ask('问题'))).status, 503);
-    request = await fake.open({ AGENT_TIMEOUT_MS: '400' });
-    assert.equal((await request('/chat', ask('界'.repeat(501)))).status, 400);
-    const longHistory = Array.from({ length: 11 }, () => [{ role: 'user', text: '问题' }, { role: 'assistant', text: '答复' }]).flat();
-    assert.equal((await request('/chat', ask('问题', longHistory))).status, 400);
-    assert.equal((await request('/chat', ask('问题', [{ role: 'user', text: '此前' },
-      { role: 'assistant', text: '字'.repeat(6000) }]))).status, 413);
-    assert.equal((await request('/chat')).status, 405);
-    assert.equal((await request('/chat/status', ask('问题'))).status, 405);
-    const timedOut = await request('/chat', ask('等待超时'));
-    assert.equal(timedOut.status, 504);
-    assert.match(await timedOut.text(), /超时/);
-    const auth = await request('/chat', ask('模型认证失败'));
-    assert.equal(auth.status, 503);
-    assert.match(await auth.text(), /模型.*密钥/);
-    for (const [status, message] of [[503, /Reliquary.*不可用/], [401, /Reliquary.*密钥/]] as const) {
-      fake.setMcpStatus(status);
+    const request = await fake.open();
+    const rejected: Plan = [
+      ...['read', 'bash', 'search', 'list_libraries', 'shelf_submit', 'shelf_find', 'shelf_get', 'shelf_query']
+        .map(name => ({ name, arguments: {} })),
+      { name: 'showcase_overview', arguments: { library_id: 'other' } },
+      { name: 'showcase_find', arguments: { offset: 1, q: '型号' } },
+      { name: 'showcase_find', arguments: { q: '型号', limit: 51 } },
+      ...[{ library_id: 'other' }, { ancestor_id: 'line-a' }, { as_of: asOf }, { part_id: 'part-x' }, { limit: '2' },
+        { limit: 101 }, { offset: -1 }, { sale_statuses: [{ region: 'eu', conditions: [] }] },
+        { certification: { no_region: true } }].map(args => ({ name: 'showcase_query', arguments: args })),
+      { name: 'showcase_model', arguments: { node_id: 'model-a' } },
+      { name: 'showcase_model', arguments: { id: '..' } },
+      { name: 'showcase_model', arguments: { id: 'line/model-a' } },
+    ];
+    fake.plan(rejected);
+    const response = await request('/chat', ask('尝试越界工具'));
+    assert.equal(response.status, 200, await response.clone().text());
+    const results = fake.results();
+    assert.equal(results.length, rejected.length);
+    for (const result of results) assert.match(result, /(?:invalid_arguments|not found|Unknown tool|Validation|展示查询契约|型号 ID 格式)/i);
+    assert.deepEqual(fake.calls, []);
+  });
+
+  test(scope + '：展示后端不可用时对话返回中文错误，就绪状态为 false', { skip }, async t => {
+    const fake = await setup(t, sockets);
+    const request = await fake.open();
+    fake.plan(overviewStep);
+    for (const failure of ['network', 'redirect', 'invalid-json', 503, 401, 404, 409] as const) {
+      fake.failBackend(failure);
+      const message = failure === 404 ? /未找到展示库/
+        : failure === 409 ? /多个候选展示库/ : /展示数据暂时不可用/;
       const readiness = await request('/chat/status');
       assert.equal(readiness.status, 503);
-      assert.match(await readiness.text(), message);
-      const unavailable = await request('/chat', ask('问题'));
-      assert.equal(unavailable.status, 503);
-      const body = await unavailable.text();
-      assert.match(body, message);
-      assert.doesNotMatch(body, /http:|library-secret|model-secret/);
+      const status = await readiness.json();
+      assert.equal(status.ready, false);
+      assert.match(status.reason, message);
+      const response = await request('/chat', ask('读取展示数据'));
+      assert.equal(response.status, 503);
+      assert.match((await response.json()).error, message);
+      assert.ok(fake.results().every(result => !/http:|model-secret/.test(result)));
     }
-    assert.doesNotMatch(JSON.stringify(fake.logs), /http:|library-secret|model-secret/);
+    assert.doesNotMatch(JSON.stringify(fake.logs), /http:|model-secret/);
   });
 
-  test(scope + '：每轮重选展示库，找不到或出现歧义时不查询货架', { skip }, async t => {
-    const fake = await setup(t, sockets);
-    fake.setLibraries([demoLibrary]);
-    const request = await fake.open({ RELIQUARY_SHOWCASE_LIBRARY: '' });
-    assert.equal((await request('/health')).status, 200);
-    let start = fake.calls.length;
-    assert.equal((await request('/chat', ask('换库'))).status, 200);
-    assert.deepEqual(fake.calls.slice(start).map(call => [call.name, call.arguments.library_id]), [
-      ['list_libraries', undefined], ['shelf_find', demoLibrary.id],
-    ]);
-    const second = { ...demoLibrary, id: 'new-shelf-id', name: '第二展示库', directory: 'new-shelf' };
-    fake.setLibraries([second]);
-    start = fake.calls.length;
-    assert.equal((await request('/chat', ask('换库'))).status, 200);
-    assert.deepEqual(fake.calls.slice(start).map(call => [call.name, call.arguments.library_id]), [
-      ['list_libraries', undefined], ['shelf_find', second.id],
-    ]);
-    for (const [libraries, message] of [[[], /未找到.*展示库/], [[second, demoLibrary], /多个.*展示库/]] as const) {
-      fake.setLibraries([...libraries]);
-      start = fake.calls.length;
-      const modelRequests = fake.contexts.length;
-      const chat = await request('/chat', ask('换库'));
-      assert.equal(chat.status, 503);
-      assert.match(await chat.text(), message);
-      assert.deepEqual(fake.calls.slice(start).map(call => call.name), ['list_libraries']);
-      assert.equal(fake.contexts.length, modelRequests);
-      const status = await request('/chat/status');
-      assert.equal(status.status, 503);
-      assert.match((await status.json()).reason, message);
-    }
-    const missing = await fake.open({ RELIQUARY_SHOWCASE_LIBRARY: 'missing' });
-    assert.equal((await missing('/chat', ask('换库'))).status, 503);
-  });
-
-  test(scope + '：公开详情只展示有记录的型号与产品线，只有产品线可用于筛选', { skip }, async t => {
+  test(scope + '：跨站 POST 在访问后端和模型前拒绝', { skip }, async t => {
     const fake = await setup(t, sockets);
     const request = await fake.open();
-    const response = await request('/chat', ask('节点范围'));
-    assert.equal(response.status, 200, await response.clone().text());
-    assert.deepEqual((await response.json()).model_ids, ['model-a']);
-    const results = fake.contexts.at(-1)!.messages.filter((message: any) => message.role === 'tool')
-      .map((message: any) => JSON.parse(message.content));
-    const [product, platform, part, unrecorded, missing, ...rest] = results;
-    for (const result of [product, platform, part, unrecorded]) assert.deepEqual(result, missing);
-    assert.equal(missing.ok, false);
-    assert.doesNotMatch(JSON.stringify(results), /product-a|platform-a|not-recorded|隐藏的未记录型号/);
-    const [productFilter, platformFilter, modelFilter, lineFilter, model] = rest;
-    for (const result of [productFilter, platformFilter, modelFilter]) assert.equal(result.ok, false);
-    assert.equal(lineFilter.ok, true);
-    assert.deepEqual(fake.calls.filter(call => call.name === 'shelf_query').map(call => call.arguments.ancestor_id), ['line-a']);
-    assert.equal(model.data.models[0].product_name, '示例产品');
-    assert.equal(model.data.models[0].platform, '示例平台');
-    assert.deepEqual(model.data.models[0].product_line, { id: 'line-a', name: '示例产品线' });
-  });
-
-  test(scope + '：选库后屏蔽解析器凭据', { skip }, async t => {
-    const fake = await setup(t, sockets);
-    const request = await fake.open();
-    fake.setLibraries([{ ...demoLibrary, shelf_config: { ...demoLibrary.shelf_config, parsers: [
-      { authorization: 'Bearer synthetic-parser-key' }, { authorization: 'Basic synthetic-second-parser-key' },
-    ] } }]);
-    const result = await request('/chat', ask('解析器 synthetic-parser-key', [
-      { role: 'user', text: '历史' }, { role: 'assistant', text: 'Basic synthetic-second-parser-key' },
-    ]));
-    assert.equal(result.status, 200, await result.clone().text());
-    assert.equal((await result.json()).answer, '[已隐藏] [已隐藏]');
-    const toolResult = fake.contexts.at(-1)!.messages.find((message: any) => message.role === 'tool');
-    assert.equal(JSON.parse(toolResult.content).data.items[0].name, '型号 A [已隐藏]');
-    assert.doesNotMatch(JSON.stringify(fake.logs), /synthetic-(?:second-)?parser-key/);
-  });
-
-  test(scope + '：跨站 POST 在访问 MCP 和模型前拒绝', { skip }, async t => {
-    const fake = await setup(t, sockets);
-    const request = await fake.open();
-    const before = fake.calls.length;
     const body = ask('跨站测试');
     const blocked = await request('/chat', { ...body, headers: { ...body.headers, 'Sec-Fetch-Site': 'cross-site' } });
     assert.equal(blocked.status, 403);
-    assert.equal(fake.calls.length, before);
-    assert.equal(fake.contexts.length, 0);
+    assert.deepEqual(fake.calls, []);
+    assert.deepEqual(fake.contexts, []);
     const allowed = await request('/chat', { ...body, headers: { ...body.headers, 'Sec-Fetch-Site': 'same-origin' } });
     assert.equal(allowed.status, 200, await allowed.clone().text());
   });
 }
 
+test('模型密钥从问题、历史、工具数据、答案和日志中脱敏，访客会话无残留', async t => {
+  const fake = await setup(t);
+  const request = await fake.open();
+  fake.setDetail({ ...detail, model: { ...detail.model, sale_statuses: [
+    { ...detail.model.sale_statuses[0], notes: '说明 ' + modelKey },
+  ] } });
+  fake.plan([{ name: 'showcase_model', arguments: { id: 'model-c' } }]);
+  const response = await request('/chat', ask('脱敏 ' + modelKey, [
+    { role: 'user', text: '前一问' }, { role: 'assistant', text: '不可信的前一答 ' + modelKey },
+  ]));
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(await response.json(), { answer: modelAnswer + '[已隐藏]', as_of: asOf, model_ids: ['model-c'] });
+  assert.match(JSON.stringify(fake.contexts[0]), /不可信的前一答/);
+  assert.equal(JSON.parse(fake.results()[0]).model.sale_statuses[0].notes, '说明 [已隐藏]');
+  fake.plan([]);
+  assert.deepEqual(await (await request('/chat', ask('新问题'))).json(), { answer: modelAnswer, as_of: null, model_ids: [] });
+  assert.doesNotMatch(JSON.stringify(fake.contexts.at(-1)), /前一问|前一答|model-c/);
+  assert.deepEqual(await readdir(fake.dataDir), []);
+  assert.doesNotMatch(JSON.stringify(fake.logs), /脱敏|已有货架记录|model-secret/);
+});
+
+test('型号不存在时给出查不到的工具结果，保留正常对话', async t => {
+  const fake = await setup(t);
+  const request = await fake.open();
+  fake.plan([{ name: 'showcase_model', arguments: { id: 'missing' } }]);
+  const response = await request('/chat', ask('查询不存在的型号'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { answer: modelAnswer, as_of: null, model_ids: [] });
+  assert.deepEqual(fake.results(), ['展示货架中查不到该型号。']);
+});
+
+test('模型与后端查询超时均返回中文 504，模型认证失败保留中文提示', async t => {
+  const fake = await setup(t);
+  const request = await fake.open({ AGENT_TIMEOUT_MS: '200' });
+  const modelTimeout = await request('/chat', ask('模型超时'));
+  assert.equal(modelTimeout.status, 504);
+  assert.match((await modelTimeout.json()).error, /回答超时/);
+  const auth = await request('/chat', ask('模型认证失败'));
+  assert.equal(auth.status, 503);
+  assert.match((await auth.json()).error, /模型认证失败.*模型密钥/);
+  fake.failBackend('timeout');
+  fake.plan(overviewStep);
+  const backendTimeout = await request('/chat', ask('查询展示数据'));
+  assert.equal(backendTimeout.status, 504);
+  assert.match((await backendTimeout.json()).error, /回答超时/);
+});
+
+test('无模型时存活，拒绝无效请求、过长输入与不支持的方法', async t => {
+  const fake = await setup(t);
+  const unconfigured = await fake.open({ MODEL_API_KEY: '' });
+  assert.equal((await unconfigured('/health')).status, 200);
+  const noModel = await unconfigured('/chat/status');
+  assert.equal(noModel.status, 503);
+  assert.deepEqual(await noModel.json(), { ready: false, reason: '展示助手未配置可用模型。' });
+  assert.equal((await unconfigured('/chat', ask('问题'))).status, 503);
+  const request = await fake.open();
+  const fullHistory = Array.from({ length: 10 }, () => [{ role: 'user', text: '问题' }, { role: 'assistant', text: '答复' }]).flat();
+  assert.equal((await request('/chat', ask('𠮷'.repeat(500), fullHistory))).status, 200);
+  assert.equal((await request('/chat', ask('𠮷'.repeat(501)))).status, 400);
+  assert.equal((await request('/chat', ask('问题', [...fullHistory, ...fullHistory.slice(0, 2)]))).status, 400);
+  assert.equal((await request('/chat', ask('问题', [{ role: 'system', text: '无效' }]))).status, 400);
+  assert.equal((await request('/chat', ask('   '))).status, 400);
+  assert.equal((await request('/chat', ask('问题', [{ role: 'user', text: '此前' },
+    { role: 'assistant', text: '字'.repeat(6000) }]))).status, 413);
+  assert.equal((await request('/chat')).status, 405);
+  assert.equal((await request('/chat/status', ask('问题'))).status, 405);
+});
 
 const chatgptAccess = `header.${Buffer.from(JSON.stringify({
   'https://api.openai.com/auth': { chatgpt_account_id: 'showcase-test' },
@@ -393,7 +399,7 @@ async function subscriptionResponse(request: Request) {
   assert.equal(request.headers.get('authorization'), 'Bearer ' + chatgptAccess);
   const bytes = Buffer.from(await request.arrayBuffer());
   const payload = (request.headers.get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes).toString();
-  assert.doesNotMatch(payload, /library-secret|refresh-secret|\.signature|HIDDEN_MCP/);
+  assert.doesNotMatch(payload, /refresh-secret|\.signature/);
   assert.match(payload, /前一问/);
   const item = { type: 'message', id: 'msg_showcase', role: 'assistant', status: 'completed',
     content: [{ type: 'output_text', text: '连接正常。refresh-secret', annotations: [] }] };
@@ -407,7 +413,7 @@ async function subscriptionResponse(request: Request) {
 }
 
 test('默认 ChatGPT 模式只读取独立 auth.json，模型请求和答复都脱敏', async t => {
-  const fake = await setup(t, false);
+  const fake = await setup(t);
   const env = { MODEL_SOURCE: undefined, MODEL_NAME: undefined };
   const missing = await fake.open(env);
   assert.equal((await missing('/chat/status')).status, 503);
@@ -416,7 +422,7 @@ test('默认 ChatGPT 模式只读取独立 auth.json，模型请求和答复都�
   } }), { mode: 0o600 });
   assert.deepEqual(await (await missing('/chat/status')).json(), { ready: true });
   const response = await missing('/chat', ask('访问 ' + chatgptAccess, [
-    { role: 'user', text: '前一问 library-secret' }, { role: 'assistant', text: 'refresh-secret' },
+    { role: 'user', text: '前一问' }, { role: 'assistant', text: 'refresh-secret' },
   ]));
   assert.equal(response.status, 200, await response.clone().text());
   assert.deepEqual(await response.json(), { answer: '连接正常。[已隐藏]', as_of: null, model_ids: [] });

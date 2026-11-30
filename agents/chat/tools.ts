@@ -14,8 +14,6 @@ export type QueryToolsOptions = {
   readonly toolNames: readonly string[];
   // Preload the workflow guide and register the read-only tools it references.
   readonly loadGuide: boolean;
-  readonly useInstructions?: boolean;
-  readonly projectOutput?: (name: string, raw: unknown, redact: (text: string) => string) => { data: Json; warnings: string[] };
 };
 const DEFAULT_QUERY_TOOLS_OPTIONS: QueryToolsOptions = { toolNames: TOOL_NAMES, loadGuide: true };
 
@@ -49,7 +47,7 @@ function closeSchema(value: unknown): unknown {
   return schema;
 }
 
-export function toolData(result: CallToolResult): unknown {
+function toolData(result: CallToolResult): unknown {
   if (result.isError) throw new QueryError('query_rejected', 'Reliquary 拒绝了本次查询，请核对目标、参数和业务时间');
   if (result.structuredContent !== undefined) return result.structuredContent;
   const text = result.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -84,16 +82,9 @@ export class QueryTools {
     }
   }
 
-  protectLibraryParserSecrets(library: Record<string, unknown>) {
-    const parsers = record(library.shelf_config ?? {}).parsers;
-    if (Array.isArray(parsers)) this.protectSecrets(...parsers.map(parser => String(record(parser).authorization ?? '')));
-  }
-
   async initialize(): Promise<void> {
-    if (this.options.useInstructions !== false) {
-      this.instructions = this.redact(this.client.instructions ?? '');
-      if (!this.instructions.trim()) throw new QueryError('missing_rules', 'Reliquary 未提供使用规则');
-    }
+    this.instructions = this.redact(this.client.instructions ?? '');
+    if (!this.instructions.trim()) throw new QueryError('missing_rules', 'Reliquary 未提供使用规则');
     const available = await this.client.listTools();
     this.schemas.clear();
     const shelf = available.find(tool => tool.name === 'shelf_submit');
@@ -184,7 +175,8 @@ export class QueryTools {
           if (!this.config.libraries.includes(String(library.id))) continue;
           this.libraries.set(String(library.directory ?? library.id), String(library.id));
           this.libraries.set(String(library.id), String(library.id));
-          this.protectLibraryParserSecrets(library);
+          const parsers = record(library.shelf_config ?? {}).parsers;
+          if (Array.isArray(parsers)) this.protectSecrets(...parsers.map(parser => String(record(parser).authorization ?? '')));
         }
       }
       if (name === 'list_follows') {
@@ -217,7 +209,7 @@ export class QueryTools {
           throw new QueryError('library_scope', '图谱响应超出管理员配置的目标库');
         }
       }
-      const projected = this.options.projectOutput?.(name, raw, this.redact) ?? this.projector.project(name, raw);
+      const projected = this.projector.project(name, raw);
       if (Buffer.byteLength(JSON.stringify(projected)) > 128 * 1024) {
         throw new QueryError('result_too_large', '结果过大，请缩小范围、分页或分段读取');
       }
@@ -337,11 +329,12 @@ export class QueryTools {
   }
 }
 
-export async function connectMcp(url: string, apiKey: string, timeoutMs: number, name: string): Promise<McpClient> {
-  const client = new McpClient({ name, version: '1', requestTimeoutMs: timeoutMs });
+export async function connectQueryTools(config: Config, options: QueryToolsOptions = DEFAULT_QUERY_TOOLS_OPTIONS): Promise<QueryTools> {
+  const url = `${config.apiURL}/mcp`;
+  const client = new McpClient({ name: 'reliquary-query-demo', version: '1', requestTimeoutMs: config.timeoutMs });
   const transport = new StreamableHttpTransport({
     url, openGetStream: false, maxMessageBytes: 8 * 1024 * 1024,
-    headers: { Authorization: `Bearer ${apiKey}` },
+    headers: { Authorization: `Bearer ${config.apiKey}` },
     fetch: async (input, init) => {
       if (String(input) !== url) throw new QueryError('endpoint_changed', '查询端点发生变化');
       const response = await fetch(input, { ...init, redirect: 'error' });
@@ -364,16 +357,6 @@ export async function connectMcp(url: string, apiKey: string, timeoutMs: number,
   });
   try {
     await client.connect(transport);
-    return client;
-  } catch (error) {
-    await client.close().catch(() => {});
-    throw error;
-  }
-}
-
-export async function connectQueryTools(config: Config, options: QueryToolsOptions = DEFAULT_QUERY_TOOLS_OPTIONS): Promise<QueryTools> {
-  const client = await connectMcp(`${config.apiURL}/mcp`, config.apiKey, config.timeoutMs, 'reliquary-query-demo');
-  try {
     const tools = new QueryTools(config, client, options);
     await tools.initialize();
     return tools;
