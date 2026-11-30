@@ -78,3 +78,6 @@ packages/protoc-*.zip
 configure-ollama.sh
 fix-docker.sh
 /scripts/scale_dev_jobs.sh
+
+# Local showcase credentials.
+showcase-agent.env

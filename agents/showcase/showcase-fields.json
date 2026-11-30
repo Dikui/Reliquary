@@ -1,0 +1,9 @@
+{
+  "ShowcaseShelf": ["library", "as_of", "regions", "product_lines", "models"],
+  "ShowcaseNamedEntity": ["id", "name"],
+  "ShowcaseRegion": ["key", "name"],
+  "ShowcaseModel": ["id", "name", "product_name", "platform", "product_line", "current_stage", "sale_statuses", "checklist", "certifications"],
+  "ShowcaseSaleStatus": ["region", "region_name", "status", "raw", "notes", "planned_eom", "conditional"],
+  "ShowcaseChecklistItem": ["name", "status", "status_label", "gap", "has_file"],
+  "ShowcaseCertification": ["standard_name", "status", "region_name", "origin"]
+}

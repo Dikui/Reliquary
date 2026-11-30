@@ -73,11 +73,13 @@ function codexCredentialStore(path: string): CredentialStore {
   };
 }
 
-function safeMessage(message: AssistantMessage, redact: (text: string) => string): AssistantMessage {
+function safeMessage(message: AssistantMessage, redact: (text: string) => string, authenticationError?: string): AssistantMessage {
   const safe = redactValue(message, redact);
   delete safe.diagnostics;
   if (safe.errorMessage) {
-    safe.errorMessage = /needs_login/.test(safe.errorMessage)
+    safe.errorMessage = authenticationError && /needs_login|authentication_error|invalid_api_key|\b(?:401|403)\b/i.test(safe.errorMessage)
+      ? authenticationError
+      : /needs_login/.test(safe.errorMessage)
       ? '请重新完成 Pi 的 ChatGPT 登录后重试'
       : /subscription_paused|subscription_sharing_usage/.test(safe.errorMessage)
       ? 'ChatGPT 订阅调用已暂停，请检查订阅用量后重试'
@@ -86,11 +88,11 @@ function safeMessage(message: AssistantMessage, redact: (text: string) => string
   return safe;
 }
 
-function safeStreamEvent(event: AssistantMessageEvent, redact: (text: string) => string): AssistantMessageEvent {
+function safeStreamEvent(event: AssistantMessageEvent, redact: (text: string) => string, authenticationError?: string): AssistantMessageEvent {
   const safe = redactValue(event, redact);
-  if ('partial' in safe) safe.partial = safeMessage(safe.partial, redact);
-  if (safe.type === 'done') safe.message = safeMessage(safe.message, redact);
-  if (safe.type === 'error') safe.error = safeMessage(safe.error, redact);
+  if ('partial' in safe) safe.partial = safeMessage(safe.partial, redact, authenticationError);
+  if (safe.type === 'done') safe.message = safeMessage(safe.message, redact, authenticationError);
+  if (safe.type === 'error') safe.error = safeMessage(safe.error, redact, authenticationError);
   return safe;
 }
 
@@ -157,7 +159,8 @@ export async function refreshModelCatalog(config: Config, shutdown: AbortSignal)
   }
 }
 
-export async function modelRuntime(config: Config, queries: QueryTools) {
+export async function modelRuntime(config: Config, queries: QueryTools,
+  options: { redactContext?: boolean; authenticationError?: string } = {}) {
   const subscription = config.modelAPI === 'openai-codex-responses';
   const authPath = config.authFile;
   const { redact } = queries;
@@ -196,10 +199,11 @@ export async function modelRuntime(config: Config, queries: QueryTools) {
           const credential = readStoredCredential(provider, authPath);
           if (credential?.type === 'oauth') queries.protectSecrets(credential.access, credential.refresh);
         }
-        const source = originalStream(args[0], args[1], { ...args[2], transport: 'sse' });
-        for await (const event of source) output.push(safeStreamEvent(event, redact));
+        const context = options.redactContext ? redactValue(args[1], redact) : args[1];
+        const source = originalStream(args[0], context, { ...args[2], transport: 'sse' });
+        for await (const event of source) output.push(safeStreamEvent(event, redact, options.authenticationError));
         const result = await source.result();
-        output.end(safeMessage(result, redact));
+        output.end(safeMessage(result, redact, options.authenticationError));
       } catch {
         const model = args[0];
         const error: AssistantMessage = {
