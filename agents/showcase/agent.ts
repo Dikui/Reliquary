@@ -177,10 +177,11 @@ export async function openSession(config: Config, shelf: Shelf, runtime: Runtime
   }
 
   return {
-    async ask(question: string, countTool: () => void) {
+    async ask(question: string, countTool: () => void, onSuccessfulTool?: () => void) {
       signal.throwIfAborted();
       const unsubscribe = session.subscribe(event => {
         if (event.type === 'tool_execution_start') countTool();
+        if (event.type === 'tool_execution_end' && !event.isError) onSuccessfulTool?.();
       });
       const cancel = () => { void session.abort().catch(() => {}); };
       signal.addEventListener('abort', cancel, { once: true });

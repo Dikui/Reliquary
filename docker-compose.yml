@@ -66,6 +66,8 @@ services:
     build:
       context: ./agents
       dockerfile: showcase/Dockerfile
+      args:
+        COMMIT_ID_ARG: ${RELIQUARY_COMMIT:-}
     env_file:
       - path: ./showcase-agent.env
         required: false

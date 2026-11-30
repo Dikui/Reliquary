@@ -39,8 +39,9 @@ class DeploymentTests(unittest.TestCase):
             template = base / 'config/prompt_templates/processing.yaml'
             template.parent.mkdir(parents=True)
             template.write_text(content)
-        heads = iter(('head1', 'head2', 'head3', 'head4'))
-        base = {'app': 'app-base', 'frontend': 'ui-base', 'showcase': 'showcase-base'}
+        heads = iter(('head1', 'head2', 'head3', 'head4', 'head5'))
+        base = {'app': 'app-base', 'frontend': 'ui-base', 'showcase': 'showcase-base',
+                'showcase-agent': 'showcase-agent-base'}
         current = {name: {'id': name + '0', 'reference': name + '0', 'commit': base[name]} for name in deployer.SERVICES}
         built, image_ids, commands, build_inputs, frontend_builds = {}, {}, [], [], []
         ctx = mock.Mock(root=directory, env={'COMPOSE_FILE': 'docker-compose.yml'})
@@ -72,7 +73,8 @@ class DeploymentTests(unittest.TestCase):
                     ('showcase-base', 'head2'): {'frontend/src/main.ts', 'showcase/src/App.vue'},
                     ('app-base', 'head3'): {'frontend/src/main.ts', 'showcase/src/App.vue', 'cmd/service/main.go'},
                     ('head1', 'head3'): {'showcase/src/App.vue', 'cmd/service/main.go'},
-                    ('head2', 'head3'): {'cmd/service/main.go'}}.get((revision, head), {'docs/update.md'})
+                    ('head2', 'head3'): {'cmd/service/main.go'},
+                    ('showcase-agent-base', 'head4'): {'agents/showcase/http.ts'}}.get((revision, head), {'docs/update.md'})
         def runtime(_ctx):
             return {name: {'id': info['id'], 'reference': info['reference'],
                            'labels': {'org.opencontainers.image.revision': info['commit']}}
@@ -111,22 +113,31 @@ class DeploymentTests(unittest.TestCase):
             state = json.loads(override.read_text())['x-reliquary-revisions']
             self.assertEqual(state['app']['commit'], 'head3')
             self.assertNotEqual(state['app']['id'], 'app0')
+            app_id = state['app']['id']
             self.assertEqual(state['frontend']['commit'], 'head1')
             self.assertEqual(state['frontend']['id'], first_frontend_id)
             self.assertEqual(state['showcase'], {'commit': 'head2', 'id': showcase_id})
+            self.assertEqual(deployer.update(source, directory, all_services=False, dry_run=False), ['showcase-agent'])
+            assistant_state = json.loads(override.read_text())['x-reliquary-revisions']
+            self.assertEqual(assistant_state['showcase-agent']['commit'], 'head4')
+            self.assertNotEqual(assistant_state['showcase-agent']['id'], 'showcase-agent0')
+            self.assertEqual({name: assistant_state[name] for name in ('app', 'frontend', 'showcase')},
+                             {name: state[name] for name in ('app', 'frontend', 'showcase')})
             self.assertEqual(deployer.update(source, directory, all_services=True, dry_run=False), list(deployer.SERVICES))
             state = json.loads(override.read_text())['x-reliquary-revisions']
-            self.assertEqual([state[name]['commit'] for name in deployer.SERVICES], ['head4'] * 3)
+            self.assertEqual({item['commit'] for item in state.values()}, {'head5'})
         self.assertEqual((directory / 'config/prompt_templates/processing.yaml').read_text(),
                          'custom runtime template')
         env = deployer.admin.read_env(directory / '.env')
         self.assertEqual(env['COMPOSE_FILE'].split(os.pathsep).count(str(override)), 1)
-        self.assertEqual([list(c['services']) for c in build_inputs], [['frontend'], ['showcase'], ['app'], list(deployer.SERVICES)])
+        self.assertEqual([list(c['services']) for c in build_inputs],
+                         [['frontend'], ['showcase'], ['app'], ['showcase-agent'], list(deployer.SERVICES)])
         self.assertTrue(build_inputs[1]['services']['showcase']['image'].startswith('reliquary-showcase:'))
         self.assertEqual([args[1:] for args in frontend_builds], [['--reuse-deps'], []])
         self.assertEqual(source_check.call_args_list, [
             mock.call(directory / '.maintenance-runtime', 'app0', ctx.app),
             mock.call(directory / '.maintenance-runtime', 'app0', ctx.app),
+            mock.call(directory / '.maintenance-runtime', app_id, ctx.app),
         ])
         self.assertEqual(record_runtime.call_count, 2)
         ctx.compose.assert_any_call('exec', '-T', 'frontend', 'nginx', '-s', 'reload')
@@ -156,6 +167,12 @@ class DeploymentTests(unittest.TestCase):
                          {'showcase'})
         self.assertEqual(deployer.affected({'showcase/tests/shelf.test.ts'}), set())
         self.assertEqual(deployer.affected({'frontend/src/api/shelf.ts'}), {'app', 'frontend'})
+
+    def test_showcase_agent_build_inputs_only_select_the_assistant(self):
+        for paths in ({'agents/showcase/http.ts', 'agents/showcase/Dockerfile'}, {'agents/chat/pi.ts'},
+                      {'agents/package-lock.json'}):
+            self.assertEqual(deployer.affected(paths), {'showcase-agent'})
+        self.assertEqual(deployer.affected({'agents/showcase/http.test.ts', 'agents/showcase/fixtures.test-support.ts'}), set())
 
     @contextmanager
     def deployed_changes(self, paths, *, baselines=None, services=deployer.SERVICES):
@@ -203,6 +220,43 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(deployer.deploy(source, directory), list(deployer.SERVICES))
         self.assertEqual(deployer.admin.read_env(env)['FEATURE'], 'on')
         self.assertIn('FEATURE 将补入模板默认值', output.getvalue())
+
+    def test_update_adds_the_showcase_agent_and_its_volume_to_an_older_runtime(self):
+        temp, source, directory = self.fixture()
+        self.addCleanup(temp.cleanup)
+        baselines = self.compose_fixture(source, directory)
+        live = directory / 'docker-compose.yml'
+        desired = source / live.name
+        old = json.loads(baselines[live.name])
+        showcase = {'image': 'reliquary-showcase:template', 'pull_policy': 'never'}
+        old['services']['showcase'] = showcase
+        baselines[live.name] = json.dumps(old).encode()
+        current = json.loads(live.read_text())
+        current['services']['showcase'] = {**showcase, 'image': 'installed-showcase'}
+        live.write_text(json.dumps(current))
+        new = json.loads(desired.read_text())
+        new['services']['showcase'] = showcase
+        agent = {'image': 'reliquary-showcase-agent:template', 'pull_policy': 'never',
+                 'env_file': [{'path': 'showcase-agent.env', 'required': False}],
+                 'volumes': [{'type': 'volume', 'source': 'showcase-agent-data', 'target': '/data'}]}
+        new['services']['showcase-agent'] = agent
+        new['volumes'] = {'showcase-agent-data': {'name': 'customer_showcase-agent-data'}}
+        desired.write_text(json.dumps(new))
+        (source / 'agents/showcase').mkdir(parents=True)
+        (source / 'agents/showcase/Dockerfile').touch()
+
+        def apply(_source, _directory, plan, **_kwargs):
+            config = json.loads(live.read_text())
+            self.assertEqual(config['services']['showcase-agent'], agent)
+            self.assertEqual(config['services']['showcase']['image'], 'installed-showcase')
+            self.assertEqual(config['volumes'], new['volumes'])
+            return plan.services
+
+        with self.deployed_changes(baselines.keys() | {'agents/showcase/Dockerfile'}, baselines=baselines,
+                                   services=('app', 'frontend', 'showcase')), \
+             mock.patch.object(deployer.subprocess, 'check_output', side_effect=self.compose_config_output), \
+             mock.patch.object(deployer, 'apply_update', side_effect=apply), redirect_stdout(io.StringIO()):
+            self.assertEqual(deployer.deploy(source, directory), list(deployer.SERVICES))
 
     def test_env_template_default_is_only_previewed_in_dry_run(self):
         temp, source, directory = self.fixture()
@@ -377,7 +431,7 @@ class DeploymentTests(unittest.TestCase):
              mock.patch.object(deployer.subprocess, 'check_output', side_effect=self.compose_config_output), \
              mock.patch.object(deployer, 'apply_update', side_effect=apply), \
              redirect_stdout(io.StringIO()):
-            self.assertEqual(deployer.deploy(source, directory), list(deployer.SERVICES))
+            self.assertEqual(deployer.deploy(source, directory), ['app', 'frontend', 'showcase'])
 
     def test_local_deploy_requires_manual_merge_for_edited_compose_or_custom_override(self):
         for conflict in ('docker-compose.yml', 'COMPOSE_FILE'):
@@ -520,7 +574,8 @@ class DeploymentTests(unittest.TestCase):
             if 'showcase' in services:
                 raise deployer.admin.AdminError('showcase failed')
 
-        with mock.patch.object(deployer.admin, 'build_service_images', return_value={'showcase': 'new-showcase'}), \
+        with mock.patch.object(deployer.admin, 'build_service_images', return_value={
+            'showcase': 'new-showcase', 'showcase-agent': 'new-showcase-agent'}), \
              mock.patch.object(deployer.admin, 'image_override', return_value={}), \
              mock.patch.object(deployer.admin, 'start_application_services', side_effect=start), \
              mock.patch.object(deployer.admin, 'record_runtime'), \
@@ -528,7 +583,7 @@ class DeploymentTests(unittest.TestCase):
             deployer.apply_update(source, directory, plan, container_frontend=True, rollback_runtime=rollback)
         self.assertEqual(calls.mock_calls, [
             mock.call.start(list(deployer.SERVICES)),
-            mock.call.compose('rm', '--force', '--stop', 'showcase'),
+            mock.call.compose('rm', '--force', '--stop', 'showcase', 'showcase-agent'),
             mock.call.config_rollback(),
             mock.call.start(list(deployer.BASE_APPLICATION_SERVICES)),
         ])
@@ -603,6 +658,7 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIn(str(directory / '.env'), args)
                 build = json.loads(Path(args[args.index('build') - 1]).read_text())['services']
                 self.assertEqual(build['frontend']['build']['dockerfile'], 'Dockerfile.build')
+                self.assertEqual(set(build), set(deployer.SERVICES))
                 for name, spec in build.items():
                     self.assertEqual(spec['build']['args']['COMMIT_ID_ARG'], revision)
                     built[name] = spec['image']

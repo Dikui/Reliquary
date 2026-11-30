@@ -32,7 +32,8 @@ import urllib.request
 ROOT = Path(os.environ.get("RELIQUARY_ADMIN_ROOT", Path(__file__).resolve().parent.parent))
 FORMAT = "reliquary-maintenance-v2"
 SECRET = re.compile(r"(?:^|[_-])(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|signature|credentials?|authorization|private[_-]?key|aes[_-]?key|cookie|nonce|verifier)(?:$|[_-])|^(?:appsecret|clientsecret|accesstoken|refreshtoken|idtoken|privatekey|passwordhash|proxyauthorization|setcookie|secretaccesskey|accesskeyid)$", re.I)
-EXCLUDED = {".git", ".scratch", ".env", ".local-data", ".maintenance-tools", ".maintenance-runtime", ".maintenance-runtime.previous", ".maintenance-schedule", ".maintenance-rebuild", ".maintenance-rebuild.json", "node_modules", "dist", ".venv", "venv", "__pycache__", ".pytest_cache"}
+SHOWCASE_ENV_FILE = "showcase-agent.env"
+EXCLUDED = {".git", ".scratch", ".env", SHOWCASE_ENV_FILE, ".local-data", ".maintenance-tools", ".maintenance-runtime", ".maintenance-runtime.previous", ".maintenance-schedule", ".maintenance-rebuild", ".maintenance-rebuild.json", "node_modules", "dist", ".venv", "venv", "__pycache__", ".pytest_cache"}
 VAULT_USER_DIRECTORIES = {".obsidian", ".trash", ".Trashes", ".Spotlight-V100"}
 VAULT_USER_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
@@ -43,7 +44,8 @@ class AdminError(RuntimeError):
 
 LOCAL_IMAGES = ".maintenance-schedule/local-deploy.images.json"
 PENDING_UPGRADE = ".maintenance-schedule/local-upgrade.pending.json"
-APPLICATION_IMAGES = {"app": "reliquary-app", "frontend": "reliquary-ui", "showcase": "reliquary-showcase"}
+APPLICATION_IMAGES = {"app": "reliquary-app", "frontend": "reliquary-ui", "showcase": "reliquary-showcase",
+                      "showcase-agent": "reliquary-showcase-agent"}
 
 
 @contextlib.contextmanager
@@ -1105,6 +1107,7 @@ def create_package(ctx, destination, args, kind="pack", previous=None):
                         raise AdminError("Runtime source materials are missing; run record-runtime --source <source-checkout> before backing up")
             # Export and validate code and image availability while writers are still running.
             code = source_copy(ctx, stage, args.include_worktree, runtime_commit, runtime_source, runtime_code)
+            # Showcase has no persistent visitor state. Its env and OAuth volume stay at the deployment.
             agent = None if delivery else agent_directory(getattr(ctx, "root", ROOT))
             with (agent_stopped(agent, args.timeout) if agent else contextlib.nullcontext()), \
                     ctx.stopped("drain" if kind == "pack" else "snapshot", args.timeout, args.keep_paused,
@@ -1197,7 +1200,10 @@ def create_package(ctx, destination, args, kind="pack", previous=None):
                     metadata["delivery"] = True
                 json_write(stage / "manifest.json", metadata)
                 agent_secrets = read_env(agent / "agent.env") if agent and (agent / "agent.env").is_file() else {}
-                scan_secrets(stage, {**effective, **{k: v for k, v in ctx.env.items() if SECRET.search(k)}, **agent_secrets})
+                showcase_env = ctx.root / SHOWCASE_ENV_FILE
+                showcase_secrets = {f"SHOWCASE_{k}": v for k, v in read_env(showcase_env).items()} if showcase_env.is_file() else {}
+                scan_secrets(stage, {**effective, **{k: v for k, v in ctx.env.items() if SECRET.search(k)},
+                                     **agent_secrets, **showcase_secrets})
                 scan_overrides = {} if ctx.direct or ctx.local_server else {"RELIQUARY_ADMIN_CLI_SCAN_HOST": str(stage)}
                 ctx.cli_json("secret-scan", "--directory", str(stage) if ctx.direct or ctx.local_server else "/maintenance-scan", overrides=scan_overrides)
                 ctx.scan_dump_credentials(stage / "database.dump")
@@ -1963,8 +1969,10 @@ def upgrade(ctx, args, *, switch_image=None, activate=None, retry=False):
             tag = revision + "-upgrade-" + secrets.token_hex(6)
             new_override = ctx.root / ".maintenance-schedule/upgrade.images.json"
             services = {ctx.app: {"image": "reliquary-app:" + tag}, "frontend": {"image": "reliquary-frontend:" + tag}}
-            if "showcase" in ctx.compose("config", "--services").decode().splitlines():
-                services["showcase"] = {"image": f"{APPLICATION_IMAGES['showcase']}:{tag}"}
+            configured = ctx.compose("config", "--services").decode().splitlines()
+            for name in ("showcase", "showcase-agent"):
+                if name in configured:
+                    services[name] = {"image": f"{APPLICATION_IMAGES[name]}:{tag}"}
             json_write(new_override, {"services": services})
             ctx.env["COMPOSE_FILE"] = ctx.env.get("COMPOSE_FILE", str(ctx.root / "docker-compose.yml")) + os.pathsep + str(new_override)
             ctx.env["RELIQUARY_COMMIT"] = revision
@@ -2028,9 +2036,8 @@ def upgrade_installed(ctx, args, source, revision):
     if retry and args.backup:
         raise AdminError("An upgrade is pending; inspect the database before retrying without --backup. "
                          "A new backup would not capture the pre-upgrade state.")
-    services = ["app", "frontend"]
-    if "showcase" in ctx.compose("config", "--services").decode().splitlines():
-        services.append("showcase")
+    configured = ctx.compose("config", "--services").decode().splitlines()
+    services = ["app", "frontend", *(name for name in ("showcase", "showcase-agent") if name in configured)]
     refs = build_service_images(ctx, source, revision, services, container_frontend=True)
     override = image_override(refs, dict.fromkeys(services, revision), require_app_label=True)
     canonical = ctx.root / LOCAL_IMAGES

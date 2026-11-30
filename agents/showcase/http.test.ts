@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer, type Server } from 'node:http';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer, Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import test, { type TestContext } from 'node:test';
 import { asOf, demoLibrary, detail, modelNode, partNode, summary } from './fixtures.test-support.js';
-import { createShowcase, serve } from './http.js';
+import { createShowcase, serve, verifyShowcase } from './http.js';
+import { loginShowcase } from './login.js';
 
 const forbidden = ['read', 'bash', 'search', 'shelf_submit', 'shelf_guide'];
 const steps = [
@@ -38,6 +39,7 @@ function fixture() {
   const contexts: Record<string, any>[] = [];
   let libraries = [demoLibrary, { ...demoLibrary, id: 'other', directory: 'other-shelf' }];
   let mcpStatus = 200;
+  let verificationTool = false;
   const hierarchy = [
     { id: 'product-a', kind: 'product', canonical_name: '示例产品', parent: 'platform-a' },
     { id: 'platform-a', kind: 'platform', canonical_name: '示例平台', parent: 'line-a' },
@@ -102,7 +104,8 @@ function fixture() {
     if (question.includes('模型认证失败')) return Response.json({ error: { message: 'http://private/model model-secret' } }, { status: 401 });
     const results = messages.slice(userIndex + 1).filter(message => message.role === 'tool');
     const parserCheck = question.includes('解析器');
-    const step = question.includes('检查') ? steps[results.length]
+    const step = question.includes('验收') && verificationTool && !results.length ? { name: 'shelf_query', arguments: { limit: 1 } }
+      : question.includes('检查') ? steps[results.length]
       : question.includes('节点范围') ? scopeSteps[results.length]
       : (question.includes('换库') || parserCheck) && !results.length ? { name: 'shelf_find', arguments: { q: '型号' } }
       : undefined;
@@ -120,7 +123,8 @@ function fixture() {
     return new Response(chunk({ role: 'assistant', ...delta }, null) + chunk({}, step ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n',
       { headers: { 'content-type': 'text/event-stream' } });
   };
-  return { calls, contexts, upstream, setLibraries: (value: typeof libraries) => { libraries = value; },
+  return { calls, contexts, upstream, enableVerificationTool: () => { verificationTool = true; },
+    setLibraries: (value: typeof libraries) => { libraries = value; },
     setMcpStatus: (value: number) => { mcpStatus = value; } };
 }
 
@@ -137,7 +141,7 @@ async function listen(t: TestContext, server: Server) {
   return 'http://127.0.0.1:' + address.port;
 }
 
-async function setup(t: TestContext, sockets: boolean) {
+async function setup(t: TestContext, sockets: boolean, probeStatus?: () => Promise<Response>) {
   const dataDir = await mkdtemp(join(tmpdir(), 'showcase-agent-'));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const fake = fixture();
@@ -160,7 +164,11 @@ async function setup(t: TestContext, sockets: boolean) {
       }
     }));
   } else {
-    t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL, init?: RequestInit) => fake.upstream(new Request(input, init)));
+    t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (probeStatus && request.url === 'http://127.0.0.1:8790/chat/status') return probeStatus();
+      return fake.upstream(request);
+    });
   }
   const env = {
     AGENT_DATA_DIR: dataDir, RELIQUARY_API_URL: target + '/mcp', RELIQUARY_API_KEY: 'library-secret',
@@ -173,11 +181,40 @@ async function setup(t: TestContext, sockets: boolean) {
     const base = sockets ? await listen(t, serve(app)) : target;
     return (path: string, init?: RequestInit) => sockets ? fetch(base + path, init) : app.handle(new Request(base + path, init));
   };
-  return { ...fake, dataDir, logs, open };
+  return { ...fake, dataDir, env, logs, open };
 }
 
 const ask = (question: string, history: unknown[] = []) => ({
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question, history }),
+});
+
+test('配置验收要求真实货架工具成功，成功后才开放相同配置的访客入口', async t => {
+  let runningStatus: () => Promise<Response> = async () => { throw new Error('showcase not listening'); };
+  const fake = await setup(t, false, () => runningStatus());
+  const candidate = { SHOWCASE_AGENT_SETUP_ID: 'candidate' };
+  const request = await fake.open(candidate);
+  assert.equal((await request('/health')).status, 200);
+  assert.equal((await request('/chat/status')).status, 503);
+  assert.equal((await request('/chat', ask('访客问题'))).status, 503);
+  assert.equal(fake.contexts.length, 0);
+
+  await assert.rejects(verifyShowcase({ ...fake.env, ...candidate }), /未成功调用货架工具/);
+  assert.equal((await request('/chat/status')).status, 503);
+  fake.enableVerificationTool();
+  await assert.rejects(verifyShowcase({ ...fake.env, ...candidate }), /无法确认运行中的展示助手状态/);
+  assert.equal((await request('/chat/status')).status, 503);
+  runningStatus = () => request('/chat/status');
+  assert.match(await verifyShowcase({ ...fake.env, ...candidate }), /已有货架记录/);
+  assert.ok(fake.calls.some(call => call.name === 'shelf_query' && call.arguments.library_id === 'shelf-id'));
+  assert.deepEqual(await (await request('/chat/status')).json(), { ready: true });
+
+  const reconfigured = await fake.open({ SHOWCASE_AGENT_SETUP_ID: 'new-candidate' });
+  assert.equal((await reconfigured('/chat/status')).status, 503);
+});
+
+test('配置验收结束后后续请求使用原生 fetch', async () => {
+  const response = await fetch('data:text/plain,showcase');
+  assert.equal(await response.text(), 'showcase');
 });
 
 for (const sockets of [false, true]) {
@@ -386,4 +423,41 @@ test('默认 ChatGPT 模式只读取独立 auth.json，模型请求和答复都�
   assert.deepEqual(await readdir(fake.dataDir), ['auth.json']);
   const codex = await fake.open({ ...env, CODEX_AUTH_FILE: join(fake.dataDir, 'auth.json') });
   assert.equal((await codex('/chat/status')).status, 503);
+});
+
+test('ChatGPT 浏览器登录只写助手的数据目录，重复授权也保持文件权限', async t => {
+  if (process.env.SHOWCASE_TEST_NO_LISTEN === '1') {
+    t.mock.method(Server.prototype, 'listen', () => { throw new Error('sandbox'); });
+  }
+  const root = await mkdtemp(join(tmpdir(), 'showcase-login-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const internal = join(root, 'pi');
+  const showcase = join(root, 'showcase');
+  await mkdir(internal);
+  const internalAuth = join(internal, 'auth.json');
+  const original = '{"openai-codex":{"type":"oauth","refresh":"internal-credential"}}';
+  await writeFile(internalAuth, original, { mode: 0o600 });
+  let refresh = 'showcase-first';
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(String(input), 'https://auth.openai.com/oauth/token');
+    assert.equal(new URLSearchParams(String(init?.body)).get('redirect_uri'), 'http://localhost:1455/auth/callback');
+    return Response.json({ access_token: chatgptAccess, refresh_token: refresh, expires_in: 3_600 });
+  });
+  const interaction: Parameters<typeof loginShowcase>[0] = {
+    notify: () => {},
+    prompt: async prompt => {
+      assert.equal(prompt.type, 'manual_code');
+      return 'synthetic-authorization-code';
+    },
+  };
+  const env = { AGENT_DATA_DIR: showcase, PI_CODING_AGENT_DIR: internal, CODEX_AUTH_FILE: internalAuth };
+  await loginShowcase(interaction, env);
+  const auth = join(showcase, 'auth.json');
+  assert.equal(JSON.parse(await readFile(auth, 'utf8'))['openai-codex'].refresh, refresh);
+  await chmod(auth, 0o644);
+  refresh = 'showcase-renewed';
+  await loginShowcase(interaction, env);
+  assert.equal(JSON.parse(await readFile(auth, 'utf8'))['openai-codex'].refresh, refresh);
+  assert.equal((await stat(auth)).mode & 0o777, 0o600);
+  assert.equal(await readFile(internalAuth, 'utf8'), original);
 });

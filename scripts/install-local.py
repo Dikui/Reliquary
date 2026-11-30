@@ -221,6 +221,14 @@ def install_images(deploy, values, app_port, frontend_port, source, revision, ag
             'image': f"{admin.APPLICATION_IMAGES['showcase']}:{tag}",
             'build': {'context': str(showcase_source / 'showcase'), 'args': {'COMMIT_ID_ARG': showcase_revision}},
         }
+    if 'showcase-agent' in config['services']:
+        # Data installation can temporarily use an app image from before the assistant existed.
+        agent_revision = revision if source == SOURCE else run('git', '-C', str(SOURCE), 'rev-parse', 'HEAD').strip()
+        builds['showcase-agent'] = {
+            'image': f"{admin.APPLICATION_IMAGES['showcase-agent']}:{tag}",
+            'build': {'context': str(SOURCE / 'agents'), 'dockerfile': 'showcase/Dockerfile',
+                      'args': {'COMMIT_ID_ARG': agent_revision}},
+        }
     print('构建后端及网页镜像，自动下载 Go、Node 和前端依赖…', flush=True)
     with tempfile.TemporaryDirectory(prefix='reliquary-install-') as temporary:
         override = Path(temporary) / 'build.json'
@@ -243,6 +251,7 @@ def install_images(deploy, values, app_port, frontend_port, source, revision, ag
 
 def announce_install(root, agent):
     print(f'资料库本体安装完成。需要群聊对话入口时运行：python3 "{root / "scripts/agent-local.py"}" configure')
+    print(f'需要货架展示页对话助手时运行：python3 "{root / "scripts/agent-local.py"}" showcase-configure')
     offer_pi(root, agent)
 
 

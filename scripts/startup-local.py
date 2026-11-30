@@ -50,7 +50,7 @@ def main(ollama):
         run(['orb', 'start'] if context == 'orbstack' else ['/usr/bin/open', '-gj', '-a', 'Docker'])
         raise RuntimeError(f'{application} is starting; retrying next minute')
     config = json.loads(run(COMPOSE + ['config', '--format', 'json']))
-    expected = SERVICES | ({'showcase'} & config['services'].keys())
+    expected = SERVICES | ({'showcase', 'showcase-agent'} & config['services'].keys())
     raw = run(COMPOSE + ['ps', '--format', 'json'])
     rows = json.loads(raw) if raw.lstrip().startswith('[') else [json.loads(line) for line in raw.splitlines() if line.strip()]
     ready = {row.get('Service') for row in rows} == expected and all(

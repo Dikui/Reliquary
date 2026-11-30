@@ -1,7 +1,8 @@
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { readStoredCredential } from '@earendil-works/pi-coding-agent';
-import { loadConfig } from '../chat/config.js';
+import { loadConfig, loadDataDir } from '../chat/config.js';
 import { QueryError, record } from '../chat/output.js';
 import { modelRuntime } from '../chat/pi.js';
 import { mcpFailure, modelAuthError, openSession, openShelf, type Turn } from './agent.js';
@@ -10,6 +11,8 @@ const maxBody = 16 * 1024;
 const invalidRequest = () => new QueryError('invalid_request', '请输入 1 至 500 字的问题，历史最多包含 10 轮问答。');
 const noModel = () => new QueryError('model_unconfigured', '展示助手未配置可用模型。');
 const down = () => new QueryError('model_unavailable', '模型暂时不可用，请稍后再试。');
+const verificationFile = '.setup-verified';
+const verificationPending = () => new QueryError('setup_pending', '展示助手尚未完成配置验收，请联系管理员。');
 
 export function validateTurn(raw: unknown): Turn {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw invalidRequest();
@@ -92,6 +95,15 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
     if (error instanceof QueryError && error.code === 'reliquary_auth') configProblem = error;
   }
   const selector = env.RELIQUARY_SHOWCASE_LIBRARY?.trim() || '';
+  const setupId = env.SHOWCASE_AGENT_SETUP_ID;
+
+  async function checkVerification() {
+    if (setupId === undefined) return;
+    if (!setupId || !config ||
+        await readFile(join(config.dataDir, verificationFile), 'utf8').catch(() => '') !== setupId) {
+      throw verificationPending();
+    }
+  }
 
   async function withSession<T>(
     signal: AbortSignal, run: (session: Awaited<ReturnType<typeof openSession>>) => T | Promise<T>, history?: Turn['history'],
@@ -117,15 +129,18 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
     }
   }
 
-  try { await withSession(new AbortController().signal, () => {}); }
+  try {
+    await checkVerification();
+    await withSession(new AbortController().signal, () => {});
+  }
   catch (error) {
     if (!(error instanceof QueryError) || ![
-      'model_unconfigured', 'reliquary_unavailable', 'reliquary_auth', 'library_not_found', 'library_ambiguous',
+      'setup_pending', 'model_unconfigured', 'reliquary_unavailable', 'reliquary_auth', 'library_not_found', 'library_ambiguous',
     ].includes(error.code)) throw error;
   }
 
   return {
-    async handle(request: Request) {
+    async handle(request: Request, onSuccessfulTool?: () => void) {
       const started = performance.now();
       const path = new URL(request.url).pathname;
       const expected = path === '/chat' ? 'POST' : path === '/chat/status' || path === '/health' ? 'GET' : undefined;
@@ -147,6 +162,7 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
           failure = 'cross_site';
           return json({ error: '展示助手拒绝跨站请求。' }, 403);
         }
+        await checkVerification();
         deadline = AbortSignal.timeout(statusRequest ? 5_000 : config?.timeoutMs ?? 60_000);
         const signal = AbortSignal.any([deadline, request.signal]);
         if (statusRequest) {
@@ -154,7 +170,7 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
           return json({ ready: true });
         }
         const turn = await bounded(readTurn(request), signal);
-        const answer = withSession(signal, session => session.ask(turn.question, () => { toolCalls++; }), turn.history);
+        const answer = withSession(signal, session => session.ask(turn.question, () => { toolCalls++; }, onSuccessfulTool), turn.history);
         return json(await bounded(answer, signal));
       } catch (error) {
         const problem = deadline?.aborted
@@ -170,6 +186,42 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
       }
     },
   };
+}
+
+export async function verifyShowcase(env: NodeJS.ProcessEnv = process.env) {
+  if (!env.SHOWCASE_AGENT_SETUP_ID) throw verificationPending();
+  const marker = join(loadDataDir(env), verificationFile);
+  await rm(marker, { force: true });
+  // Use the same handlers as nginx, with the candidate visible only to this CLI process.
+  const candidate = await createShowcase({ ...env, SHOWCASE_AGENT_SETUP_ID: undefined }, () => {});
+  const status = record(await (await candidate.handle(new Request('http://showcase.internal/chat/status'))).json());
+  if (status.ready !== true) throw new QueryError('check_status', String(status.reason ?? '展示助手未就绪。'));
+
+  let usedShelf = false;
+  const response = await candidate.handle(new Request('http://showcase.internal/chat', {
+    method: 'POST', body: JSON.stringify({ question: '配置验收：请查询货架，列出一个当前型号；若货架为空，请说明。', history: [] }),
+  }), () => { usedShelf = true; });
+  const result = record(await response.json());
+  if (!response.ok) throw new QueryError('check_answer', String(result.error ?? '展示助手未能回答。'));
+  if (!usedShelf || typeof result.answer !== 'string' || !result.answer.trim()) {
+    throw new QueryError('check_tool', '验收未成功调用货架工具并取得回答。');
+  }
+  await writeFile(marker, env.SHOWCASE_AGENT_SETUP_ID, { mode: 0o600 });
+  try {
+    const port = Number(env.AGENT_PORT ?? '8790');
+    const response = await fetch(`http://127.0.0.1:${port}/chat/status`, {
+      signal: AbortSignal.timeout(6_000),
+    });
+    const running = record(await response.json());
+    if (!response.ok || running.ready !== true) {
+      throw new QueryError('check_status', String(running.reason ?? '运行中的展示助手尚未就绪。'));
+    }
+  } catch (error) {
+    await rm(marker, { force: true });
+    if (error instanceof QueryError) throw error;
+    throw new QueryError('check_status', '无法确认运行中的展示助手状态，请检查容器日志。');
+  }
+  return result.answer;
 }
 
 export function serve(app: Awaited<ReturnType<typeof createShowcase>>) {

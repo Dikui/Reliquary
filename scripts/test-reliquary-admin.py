@@ -554,8 +554,25 @@ class AdminStorageTests(unittest.TestCase):
     # ADR 0028: the agent's proposals and sessions share the base snapshot; its credentials never enter the package.
     def test_backup_includes_stopped_agent_state_without_credentials_and_restores_it(self):
         runtime, directory, calls, docker = self.agent_runtime("runtime")
-        package = self.agent_backup(self.agent_host_context(runtime / "deploy"), docker)
+        deploy = runtime / "deploy"
+        ctx = self.agent_host_context(deploy)
+        (deploy / "showcase-agent.env").write_text("RELIQUARY_API_KEY=synthetic-showcase-api\n")
+        docker_volume = self.root / "docker-volumes/showcase-agent-data"
+        docker_volume.mkdir(parents=True)
+        (docker_volume / "auth.json").write_text("synthetic-showcase-oauth")
+        (deploy / "docker-compose.yml").write_text(json.dumps({
+            "services": {"showcase-agent": {"env_file": "./showcase-agent.env",
+                                            "volumes": ["showcase-agent-data:/data"]}},
+            "volumes": {"showcase-agent-data": {"driver": "local", "driver_opts": {"device": str(docker_volume)}}},
+        }))
+        package = self.agent_backup(ctx, docker)
         admin.check_files(package)
+        self.assertFalse(list(package.rglob("showcase-agent.env")))
+        self.assertFalse(list(package.rglob("showcase-agent-data")))
+        self.assertFalse(list(package.rglob("auth.json")))
+        for path in package.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"synthetic-showcase", path.read_bytes())
         self.assertEqual(sorted(p.name for p in (package / "agent").iterdir()), ["feishu.sqlite", "sessions"])
         self.assertIn(admin.AGENT_REQUIRED, json.loads((package / "required-credentials.json").read_text())["required"])
         compose = [call[call.index("--project-directory") + 2:] for call in calls if "--project-directory" in call]
@@ -573,6 +590,15 @@ class AdminStorageTests(unittest.TestCase):
         self.assertEqual((state / "sessions/conversation.jsonl").read_bytes(), (package / "agent/sessions/conversation.jsonl").read_bytes())
         self.assertFalse((target / "agents/chat/enabled").exists())
         self.assertIn("Feishu agent", output.getvalue())
+
+    def test_showcase_agent_api_key_in_backed_up_storage_rejects_backup(self):
+        runtime, _directory, _calls, docker = self.agent_runtime("runtime")
+        deploy = runtime / "deploy"
+        ctx = self.agent_host_context(deploy)
+        (deploy / "showcase-agent.env").write_text("RELIQUARY_API_KEY=synthetic-showcase-key\n")
+        (runtime / "files/accidental-copy.txt").write_text("synthetic-showcase-key")
+        with self.assertRaisesRegex(admin.AdminError, "Operational credential"):
+            self.agent_backup(ctx, docker)
 
     def test_agent_credential_in_state_rejects_backup_and_restarts_agent(self):
         runtime, directory, calls, docker = self.agent_runtime("runtime", leaked='{"leak":"synthetic-feishu-app-value"}\n')
