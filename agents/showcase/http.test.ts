@@ -13,7 +13,7 @@ import { loginShowcase } from './login.js';
 
 const basePath = '/api/v1/showcase';
 const modelKey = 'model-secret';
-const modelAnswer = '已有货架记录。';
+const modelAnswer = '已有货架记录：型号 C。';
 const toolNames = ['showcase_find', 'showcase_model', 'showcase_overview', 'showcase_query'];
 type Plan = { name: string; arguments: object }[];
 type ModelRequest = {
@@ -249,7 +249,7 @@ for (const sockets of [false, true]) {
     ]);
     const response = await request('/chat', ask('检查展示查询'));
     assert.equal(response.status, 200, await response.clone().text());
-    assert.deepEqual(await response.json(), { answer: modelAnswer, as_of: asOf, model_ids: ['model-a', 'model-b', 'model-c'] });
+    assert.deepEqual(await response.json(), { answer: modelAnswer, as_of: asOf, model_ids: ['model-c'] });
     const tools = fake.contexts[0].tools.map(tool => tool.function);
     assert.deepEqual(tools.map(tool => tool.name).sort(), toolNames);
     assert.deepEqual(Object.fromEntries(tools.map(tool => [tool.name, schemaContract(tool.parameters)])), schemas);

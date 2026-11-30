@@ -35,12 +35,14 @@ export async function openSession(config: ModelConfig, queries: ReturnType<typeo
   const model = runtime.getModel(config.modelAPI === 'openai-codex-responses' ? 'openai-codex' : 'reliquary-demo', config.model);
   if (!model) throw new QueryError('model_unconfigured', '展示助手未配置可用模型。');
 
-  const ids = new Set<string>();
+  // Only models named in the answer become links; tool calls often read more models than the answer cites.
+  const names = new Map<string, string>();
   let asOf: string | null = null;
   let failure: QueryError | undefined;
   let modelStatus: number | undefined;
   function noteModel(node: unknown) {
-    if (node && typeof node === 'object' && 'id' in node && typeof node.id === 'string') ids.add(node.id);
+    if (node && typeof node === 'object' && 'id' in node && typeof node.id === 'string' &&
+        'name' in node && typeof node.name === 'string' && node.name) names.set(node.id, node.name);
   }
   const customTools = queries.tools(signal, data => {
     if (typeof data.as_of === 'string' && (!asOf || Date.parse(data.as_of) >= Date.parse(asOf))) asOf = data.as_of;
@@ -108,7 +110,7 @@ export async function openSession(config: ModelConfig, queries: ReturnType<typeo
           }
           throw new QueryError('model_unavailable', '模型暂时不可用，请稍后再试。');
         }
-        return { answer: redact(text), as_of: asOf && redact(asOf), model_ids: [...ids].map(redact) };
+        return { answer: redact(text), as_of: asOf && redact(asOf), model_ids: [...names].filter(([, name]) => text.includes(name)).map(([id]) => redact(id)) };
       } finally {
         signal.removeEventListener('abort', cancel);
         unsubscribe();
