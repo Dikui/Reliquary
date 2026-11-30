@@ -107,6 +107,48 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
   } finally { await tools.close(); }
 });
 
+// The in-memory MCP server advertises tools without needing a Reliquary instance.
+async function connectToolFixture(names: readonly string[]) {
+  const pair = createInMemoryTransportPair();
+  await pair.server.start();
+  const calls: string[] = [];
+  pair.server.onMessage(async message => {
+    if (!('id' in message) || !('method' in message)) return;
+    let result: unknown;
+    if (message.method === 'initialize') result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' }, instructions: '只依据资料回答' };
+    if (message.method === 'tools/list') result = { tools: names.map(name => ({ name,
+      annotations: { readOnlyHint: true },
+      inputSchema: { type: 'object', properties: schemas[name] ?? {}, required: Object.keys(schemas[name] ?? {}) } })) };
+    if (message.method === 'tools/call') {
+      calls.push((message.params as { name: string }).name);
+      result = { isError: true, content: [] };
+    }
+    await pair.server.send({ jsonrpc: '2.0', id: message.id, result });
+  });
+  const client = new McpClient({ name: 'test', version: '1' });
+  await client.connect(pair.client);
+  return { client, calls };
+}
+
+// 任务单 01
+test('关闭流程指南时只注册调用方指定的货架查询工具', async () => {
+  const { client, calls } = await connectToolFixture(['shelf_find', 'shelf_get', 'shelf_query', 'list_libraries', 'reliquary_guide']);
+  const tools = new QueryTools(config, client, { toolNames: ['shelf_find', 'shelf_query', 'shelf_get'], loadGuide: false });
+  try {
+    await tools.initialize();
+    assert.deepEqual(tools.definitions.map(tool => tool.name).sort(), ['shelf_find', 'shelf_get', 'shelf_query']);
+    assert.deepEqual(calls, []);
+  } finally { await tools.close(); }
+});
+
+test('缺少调用方指定的查询工具时返回 missing_tool', async () => {
+  const { client } = await connectToolFixture(['shelf_find', 'shelf_query']);
+  const tools = new QueryTools(config, client, { toolNames: ['shelf_find', 'shelf_query', 'shelf_get'], loadGuide: false });
+  try {
+    await assert.rejects(tools.initialize(), { code: 'missing_tool', message: /shelf_get/ });
+  } finally { await tools.close(); }
+});
+
 test('投影保留查询证据和完整货架契约并过滤凭据', () => {
   const projector = new OutputProjector(['library'], createRedactor(['secret-value']));
   projector.project('list_libraries', { libraries: [library] });
