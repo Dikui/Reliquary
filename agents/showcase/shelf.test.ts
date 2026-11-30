@@ -13,9 +13,9 @@ const redact = createRedactor(['library-secret', 'model-secret']);
 test('只解析开启货架的展示库，ID 优先，找不到或有歧义时失败', () => {
   const second = { ...demoLibrary, id: 'other-id', directory: 'shelf-id' };
   const rows = { libraries: [demoLibrary, second, { ...demoLibrary, id: 'disabled', shelf_enabled: false }] };
-  assert.deepEqual(resolveLibrary(rows, 'shelf-id'), library);
-  assert.deepEqual(resolveLibrary(rows, 'public-shelf'), library);
-  assert.deepEqual(resolveLibrary({ libraries: [demoLibrary] }, ''), library);
+  assert.deepEqual(resolveLibrary(rows, 'shelf-id').library, library);
+  assert.deepEqual(resolveLibrary(rows, 'public-shelf').library, library);
+  assert.deepEqual(resolveLibrary({ libraries: [demoLibrary] }, '').library, library);
   assert.throws(() => resolveLibrary(rows, ''), { code: 'library_ambiguous' });
   assert.throws(() => resolveLibrary(rows, 'disabled'), { code: 'library_not_found' });
 });
@@ -40,9 +40,6 @@ test('工具结果只输出展示接口白名单和分页元数据，并清除�
   const check = (value: object, type: string, extra: string[] = []) => {
     assert.ok(Object.keys(value).every(key => [...contract[type], ...extra].includes(key)), JSON.stringify(value));
   };
-  const found = projectShelf('shelf_find', { items: [modelNode, partNode], total: 2, truncated: false }, library, redact);
-  assert.deepEqual(found, { library: { id: 'shelf-id', name: '展示库' }, regions: library.regions,
-    items: [{ id: 'model-a', name: '型号 A', kind: 'model' }], total: 2, truncated: false });
   const queried = projectShelf('shelf_query', summary, library, redact);
   assert.equal(queried.as_of, asOf);
   assert.equal(queried.total, 3);
@@ -53,8 +50,8 @@ test('工具结果只输出展示接口白名单和分页元数据，并清除�
   });
   for (const output of [queried, got]) {
     check(output, 'ShowcaseShelf', ['total', 'truncated']);
-    check(output.library, 'ShowcaseNamedEntity');
-    output.regions.forEach(region => check(region, 'ShowcaseRegion'));
+    check(output.library!, 'ShowcaseNamedEntity');
+    output.regions!.forEach(region => check(region, 'ShowcaseRegion'));
     const [model] = output.models!;
     check(model, 'ShowcaseModel');
     if (model.product_line) check(model.product_line, 'ShowcaseNamedEntity');
@@ -69,7 +66,7 @@ test('工具结果只输出展示接口白名单和分页元数据，并清除�
   }
   assert.deepEqual(got.models?.[0].checklist, [{ name: '规格书', status: 'missing', status_label: '缺', gap: true, has_file: false }]);
   assert.deepEqual(got.models?.[0].product_line, { id: 'line-a', name: '产品线' });
-  const line = projectShelf('shelf_get', { as_of: asOf, entity: {
+  const line = projectShelf('shelf_get', { as_of: asOf, recorded: true, entity: {
     id: 'line-a', canonical_name: '产品线', kind: 'product_line',
   } }, library, redact);
   check(line, 'ShowcaseShelf');
@@ -87,5 +84,34 @@ test('访客问题按 Unicode 码点限制为 500 字，历史最多十个完整
   for (const bad of [{ ...turn, question: '𠮷'.repeat(501) }, { ...turn, history: [...history, ...history] },
     { ...turn, history: [{ role: 'system', text: '无效' }] }, { ...turn, question: '   ' }]) {
     assert.throws(() => validateTurn(bad), { code: 'invalid_request' });
+  }
+});
+
+
+test('查找只返回型号和产品线候选，并用布尔值标记截断', () => {
+  const line = { id: 'line-a', canonical_name: '产品线', kind: 'product_line' };
+  const product = { ...line, id: 'product-a', kind: 'product' };
+  const platform = { ...line, id: 'platform-a', kind: 'platform' };
+  const items = [{ id: 'model-a', name: '型号 A', kind: 'model' }, { id: 'line-a', name: '产品线', kind: 'product_line' }];
+  assert.deepEqual(projectShelf('shelf_find', {
+    items: [modelNode, partNode, product, platform, line], total: 5, truncated: false, as_of: asOf,
+  }, library, redact), { items, truncated: true });
+  for (const truncated of [false, true]) {
+    assert.deepEqual(projectShelf('shelf_find', {
+      items: [modelNode, line], total: 2, truncated,
+    }, library, redact), { items, truncated });
+  }
+});
+
+test('详情将未记录的展示节点和非展示类别统一视为查不到', () => {
+  for (const kind of ['product', 'platform', 'part', 'document_requirement', 'certification']) {
+    assert.throws(() => projectShelf('shelf_get', {
+      entity: { ...modelNode, kind }, recorded: true, as_of: asOf,
+    }, library, redact), { code: 'query_rejected' });
+  }
+  for (const kind of ['product_line', 'model']) {
+    assert.throws(() => projectShelf('shelf_get', {
+      entity: { ...modelNode, kind }, recorded: false, as_of: asOf,
+    }, library, redact), { code: 'query_rejected' });
   }
 });

@@ -91,49 +91,37 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
     if (error instanceof QueryError && error.message === 'Invalid endpoint: RELIQUARY_API_URL') configProblem = mcpFailure(error);
     if (error instanceof QueryError && error.code === 'reliquary_auth') configProblem = error;
   }
-  const selector = env.RELIQUARY_SHOWCASE_LIBRARY?.trim() || env.RELIQUARY_SHOWCASE_DEFAULT_LIBRARY?.trim() || '';
-  let shelf: Awaited<ReturnType<typeof openShelf>> | undefined;
-  let runtime: Awaited<ReturnType<typeof modelRuntime>> | undefined;
-  let initializing: Promise<void> | undefined;
+  const selector = env.RELIQUARY_SHOWCASE_LIBRARY?.trim() || '';
 
-  async function initialize() {
+  async function withSession<T>(
+    signal: AbortSignal, run: (session: Awaited<ReturnType<typeof openSession>>) => T | Promise<T>, history?: Turn['history'],
+  ): Promise<T> {
     if (!config) throw configProblem;
-    if (!shelf) {
-      try { shelf = await openShelf(config, selector); }
-      catch (error) {
-        if (error instanceof QueryError && ['library_not_found', 'library_ambiguous', 'missing_tool', 'tool_contract_changed'].includes(error.code)) throw error;
-        throw mcpFailure(error);
-      }
-    }
-    if (!runtime) {
-      const model = await modelRuntime(config, shelf.queries, { redactContext: true, authenticationError: modelAuthError })
+    const shelf = await openShelf(config, selector, signal).catch(error => {
+      if (error instanceof QueryError && ['library_not_found', 'library_ambiguous', 'missing_tool', 'tool_contract_changed'].includes(error.code)) throw error;
+      throw mcpFailure(error);
+    });
+    try {
+      signal.throwIfAborted();
+      const runtime = await modelRuntime(config, shelf.queries, { redactContext: true, authenticationError: modelAuthError })
         .catch(() => { throw noModel(); });
-      // Readiness includes the SDK tool registry check, including after MCP recovery.
-      const session = await openSession(config, shelf, model, new AbortController().signal);
-      session.dispose();
-      runtime = model;
+      try {
+        const session = await openSession(config, shelf, runtime, signal, history);
+        try { return await run(session); }
+        finally { session.dispose(); }
+      } finally {
+        await runtime.settleCredentialWrites();
+      }
+    } finally {
+      await shelf.queries.close().catch(() => {});
     }
   }
 
-  function initialized() {
-    initializing ??= initialize().finally(() => { initializing = undefined; });
-    return initializing;
-  }
-
-  try { await initialized(); }
+  try { await withSession(new AbortController().signal, () => {}); }
   catch (error) {
-    if (!(error instanceof QueryError) || !['model_unconfigured', 'reliquary_unavailable', 'reliquary_auth'].includes(error.code)) {
-      await shelf?.queries.close().catch(() => {});
-      throw error;
-    }
-  }
-
-  async function usable(signal: AbortSignal) {
-    await initialized();
-    signal.throwIfAborted();
-    try { await shelf!.client.ping({ signal }); }
-    catch (error) { throw mcpFailure(error); }
-    return { config: config!, shelf: shelf!, runtime: runtime! };
+    if (!(error instanceof QueryError) || ![
+      'model_unconfigured', 'reliquary_unavailable', 'reliquary_auth', 'library_not_found', 'library_ambiguous',
+    ].includes(error.code)) throw error;
   }
 
   return {
@@ -155,20 +143,19 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
           return json({ error: '此路径不支持该请求方法。' }, 405, { Allow: expected });
         }
         if (path === '/health') return json({ ok: true });
+        if (path === '/chat' && request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') {
+          failure = 'cross_site';
+          return json({ error: '展示助手拒绝跨站请求。' }, 403);
+        }
         deadline = AbortSignal.timeout(statusRequest ? 5_000 : config?.timeoutMs ?? 60_000);
         const signal = AbortSignal.any([deadline, request.signal]);
         if (statusRequest) {
-          await bounded(usable(signal), signal);
+          await bounded(withSession(signal, () => {}), signal);
           return json({ ready: true });
         }
         const turn = await bounded(readTurn(request), signal);
-        const ask = async () => {
-          const ready = await usable(signal);
-          const session = await openSession(ready.config, ready.shelf, ready.runtime, signal, turn.history);
-          try { return await session.ask(turn.question, () => { toolCalls++; }); }
-          finally { session.dispose(); }
-        };
-        return json(await bounded(ask(), signal));
+        const answer = withSession(signal, session => session.ask(turn.question, () => { toolCalls++; }), turn.history);
+        return json(await bounded(answer, signal));
       } catch (error) {
         const problem = deadline?.aborted
           ? statusRequest ? mcpFailure(error) : new QueryError('timeout', '回答超时，请缩小问题范围后再试。')
@@ -181,11 +168,6 @@ export async function createShowcase(env: NodeJS.ProcessEnv = process.env, log: 
       } finally {
         log({ result: failure ? 'error' : 'ok', duration_ms: Math.round(performance.now() - started), tool_calls: toolCalls, reason: failure });
       }
-    },
-    async close() {
-      await initializing?.catch(() => {});
-      await shelf?.queries.close();
-      await runtime?.settleCredentialWrites();
     },
   };
 }

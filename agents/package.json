@@ -1,0 +1,5 @@
+{
+  "name": "reliquary-agents",
+  "private": true,
+  "workspaces": ["showcase"]
+}

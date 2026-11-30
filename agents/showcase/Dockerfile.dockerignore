@@ -1,4 +1,6 @@
 *
+!package.json
+!package-lock.json
 !chat/
 !chat/package.json
 !chat/tsconfig.json
@@ -8,7 +10,6 @@
 !chat/tools.ts
 !showcase/
 !showcase/package.json
-!showcase/package-lock.json
 !showcase/tsconfig*.json
 !showcase/*.ts
 showcase/*.test.ts

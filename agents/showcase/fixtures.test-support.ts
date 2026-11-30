@@ -1,6 +1,6 @@
 // 任务单 02：真实 MCP 响应形状，故意夹带展示页以外的数据。
 export const demoLibrary = { id: 'shelf-id', directory: 'public-shelf', name: '展示库', shelf_enabled: true,
-  shelf_config: { regions: [{ key: 'eu', name: '欧洲', aliases: ['内部区域别名'] }] } };
+  shelf_config: { regions: [{ key: 'eu', name: '欧洲', aliases: ['内部区域别名'] }], parsers: [] as { authorization: string }[] } };
 export const modelNode = { id: 'model-a', canonical_name: '型号 A', kind: 'model', library_id: 'shelf-id' };
 export const partNode = { id: 'part-x', canonical_name: '隐藏部件', kind: 'part', library_id: 'shelf-id' };
 export const asOf = '2026-11-30T12:00:00Z';

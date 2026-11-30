@@ -19,6 +19,11 @@ const steps = [
   { name: 'shelf_query', arguments: { sale_statuses: [{ region: 'eu' }], certification: { standard: 'IEC 62619' } } },
   { name: 'shelf_get', arguments: { node_id: 'model-a' } },
 ];
+const scopeSteps = [
+  ...['product-a', 'platform-a', 'part-x', 'not-recorded', 'missing'].map(node_id => ({ name: 'shelf_get', arguments: { node_id } })),
+  ...['product-a', 'platform-a', 'model-a', 'line-a'].map(ancestor_id => ({ name: 'shelf_query', arguments: { ancestor_id } })),
+  { name: 'shelf_get', arguments: { node_id: 'model-a' } },
+];
 const text = { type: 'string' };
 const options = { limit: { type: 'integer' }, offset: { type: 'integer' } };
 const schemas = {
@@ -61,11 +66,20 @@ function fixture() {
         calls.push(body.params);
         const { name, arguments: args } = body.params;
         const parent = hierarchy.find(node => node.id === args.node_id);
+        if (args.node_id === 'missing') {
+          result = { isError: true, content: [{ type: 'text', text: 'shelf node not found' }] };
+          return Response.json({ jsonrpc: '2.0', id: body.id, result });
+        }
+        const parser = libraries.find(library => library.id === args.library_id)?.shelf_config.parsers[0];
+        const foundModel = parser ? { ...modelNode, canonical_name: modelNode.canonical_name + ' ' + parser.authorization.split(' ')[1] } : modelNode;
         const data = name === 'list_libraries' ? { libraries }
           : name === 'shelf_query' ? summary
-          : name === 'shelf_find' ? { items: [modelNode, partNode, { ...modelNode, id: 'model-b' }], total: 3, truncated: false }
-          : parent ? { entity: { ...parent, library_id: demoLibrary.id }, as_of: asOf,
+          : name === 'shelf_find' ? { items: [foundModel, partNode, { ...modelNode, id: 'model-b' }].map(
+            node => ({ ...node, library_id: args.library_id })), total: 3, truncated: false }
+          : parent ? { entity: { ...parent, library_id: demoLibrary.id }, as_of: asOf, recorded: true,
             facts: parent.parent ? [{ field: 'belongs_to', value: { object_id: parent.parent } }] : [] }
+          : args.node_id === 'not-recorded' ? { ...detail, recorded: false, entity: { ...modelNode, id: 'not-recorded', canonical_name: '隐藏的未记录型号' } }
+          : args.node_id === partNode.id ? { entity: partNode, recorded: true, as_of: asOf }
           : detail;
         result = { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
       }
@@ -87,12 +101,19 @@ function fixture() {
     }
     if (question.includes('模型认证失败')) return Response.json({ error: { message: 'http://private/model model-secret' } }, { status: 401 });
     const results = messages.slice(userIndex + 1).filter(message => message.role === 'tool');
-    const step = question.includes('检查') ? steps[results.length] : undefined;
+    const parserCheck = question.includes('解析器');
+    const step = question.includes('检查') ? steps[results.length]
+      : question.includes('节点范围') ? scopeSteps[results.length]
+      : (question.includes('换库') || parserCheck) && !results.length ? { name: 'shelf_find', arguments: { q: '型号' } }
+      : undefined;
+    if (parserCheck) assert.doesNotMatch(JSON.stringify(body), /synthetic-parser-key|synthetic-second-parser-key/);
     const delta = step
       ? { tool_calls: [{ index: 0, id: 'call-' + results.length, type: 'function', function: {
         name: step.name, arguments: JSON.stringify(step.arguments),
       } }] }
-      : { content: '已有货架记录。library-secret model-secret' };
+      : { content: parserCheck
+        ? 'synthetic-parser-key synthetic-second-parser-key'
+        : '已有货架记录。library-secret model-secret' };
     const chunk = (delta: object, finish_reason: string | null) =>
       'data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
         choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
@@ -149,7 +170,6 @@ async function setup(t: TestContext, sockets: boolean) {
   };
   const open = async (override: NodeJS.ProcessEnv = {}) => {
     const app = await createShowcase({ ...env, ...override }, logger);
-    t.after(() => app.close());
     const base = sockets ? await listen(t, serve(app)) : target;
     return (path: string, init?: RequestInit) => sockets ? fetch(base + path, init) : app.handle(new Request(base + path, init));
   };
@@ -179,7 +199,9 @@ for (const sockets of [false, true]) {
     assert.match(first, /欧洲/);
     assert.match(first, /本轮/);
     for (const call of fake.calls.filter(call => call.name !== 'list_libraries')) assert.equal(call.arguments.library_id, 'shelf-id');
-    assert.deepEqual(fake.calls.map(call => call.name), ['list_libraries', 'shelf_find', 'shelf_query', 'shelf_get', 'shelf_get', 'shelf_get', 'shelf_get']);
+    assert.deepEqual(fake.calls.filter(call => call.name !== 'list_libraries').map(call => call.name), [
+      'shelf_find', 'shelf_query', 'shelf_get', 'shelf_get', 'shelf_get', 'shelf_get',
+    ]);
     assert.deepEqual(fake.calls.find(call => call.name === 'shelf_query')?.arguments, {
       library_id: 'shelf-id', detail: 'summary', sale_statuses: [{ region: 'eu' }], certification: { standard: 'IEC 62619' },
     });
@@ -239,13 +261,88 @@ for (const sockets of [false, true]) {
     assert.doesNotMatch(JSON.stringify(fake.logs), /http:|library-secret|model-secret/);
   });
 
-  test(scope + '：找不到展示库或有多个候选时启动失败', { skip }, async t => {
+  test(scope + '：每轮重选展示库，找不到或出现歧义时不查询货架', { skip }, async t => {
     const fake = await setup(t, sockets);
-    await assert.rejects(fake.open({ RELIQUARY_SHOWCASE_LIBRARY: 'missing' }), { code: 'library_not_found' });
-    await assert.rejects(fake.open({ RELIQUARY_SHOWCASE_LIBRARY: '' }), { code: 'library_ambiguous' });
     fake.setLibraries([demoLibrary]);
     const request = await fake.open({ RELIQUARY_SHOWCASE_LIBRARY: '' });
-    assert.equal((await request('/chat/status')).status, 200);
+    assert.equal((await request('/health')).status, 200);
+    let start = fake.calls.length;
+    assert.equal((await request('/chat', ask('换库'))).status, 200);
+    assert.deepEqual(fake.calls.slice(start).map(call => [call.name, call.arguments.library_id]), [
+      ['list_libraries', undefined], ['shelf_find', demoLibrary.id],
+    ]);
+    const second = { ...demoLibrary, id: 'new-shelf-id', name: '第二展示库', directory: 'new-shelf' };
+    fake.setLibraries([second]);
+    start = fake.calls.length;
+    assert.equal((await request('/chat', ask('换库'))).status, 200);
+    assert.deepEqual(fake.calls.slice(start).map(call => [call.name, call.arguments.library_id]), [
+      ['list_libraries', undefined], ['shelf_find', second.id],
+    ]);
+    for (const [libraries, message] of [[[], /未找到.*展示库/], [[second, demoLibrary], /多个.*展示库/]] as const) {
+      fake.setLibraries([...libraries]);
+      start = fake.calls.length;
+      const modelRequests = fake.contexts.length;
+      const chat = await request('/chat', ask('换库'));
+      assert.equal(chat.status, 503);
+      assert.match(await chat.text(), message);
+      assert.deepEqual(fake.calls.slice(start).map(call => call.name), ['list_libraries']);
+      assert.equal(fake.contexts.length, modelRequests);
+      const status = await request('/chat/status');
+      assert.equal(status.status, 503);
+      assert.match((await status.json()).reason, message);
+    }
+    const missing = await fake.open({ RELIQUARY_SHOWCASE_LIBRARY: 'missing' });
+    assert.equal((await missing('/chat', ask('换库'))).status, 503);
+  });
+
+  test(scope + '：公开详情只展示有记录的型号与产品线，只有产品线可用于筛选', { skip }, async t => {
+    const fake = await setup(t, sockets);
+    const request = await fake.open();
+    const response = await request('/chat', ask('节点范围'));
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual((await response.json()).model_ids, ['model-a']);
+    const results = fake.contexts.at(-1)!.messages.filter((message: any) => message.role === 'tool')
+      .map((message: any) => JSON.parse(message.content));
+    const [product, platform, part, unrecorded, missing, ...rest] = results;
+    for (const result of [product, platform, part, unrecorded]) assert.deepEqual(result, missing);
+    assert.equal(missing.ok, false);
+    assert.doesNotMatch(JSON.stringify(results), /product-a|platform-a|not-recorded|隐藏的未记录型号/);
+    const [productFilter, platformFilter, modelFilter, lineFilter, model] = rest;
+    for (const result of [productFilter, platformFilter, modelFilter]) assert.equal(result.ok, false);
+    assert.equal(lineFilter.ok, true);
+    assert.deepEqual(fake.calls.filter(call => call.name === 'shelf_query').map(call => call.arguments.ancestor_id), ['line-a']);
+    assert.equal(model.data.models[0].product_name, '示例产品');
+    assert.equal(model.data.models[0].platform, '示例平台');
+    assert.deepEqual(model.data.models[0].product_line, { id: 'line-a', name: '示例产品线' });
+  });
+
+  test(scope + '：选库后屏蔽解析器凭据', { skip }, async t => {
+    const fake = await setup(t, sockets);
+    const request = await fake.open();
+    fake.setLibraries([{ ...demoLibrary, shelf_config: { ...demoLibrary.shelf_config, parsers: [
+      { authorization: 'Bearer synthetic-parser-key' }, { authorization: 'Basic synthetic-second-parser-key' },
+    ] } }]);
+    const result = await request('/chat', ask('解析器 synthetic-parser-key', [
+      { role: 'user', text: '历史' }, { role: 'assistant', text: 'Basic synthetic-second-parser-key' },
+    ]));
+    assert.equal(result.status, 200, await result.clone().text());
+    assert.equal((await result.json()).answer, '[已隐藏] [已隐藏]');
+    const toolResult = fake.contexts.at(-1)!.messages.find((message: any) => message.role === 'tool');
+    assert.equal(JSON.parse(toolResult.content).data.items[0].name, '型号 A [已隐藏]');
+    assert.doesNotMatch(JSON.stringify(fake.logs), /synthetic-(?:second-)?parser-key/);
+  });
+
+  test(scope + '：跨站 POST 在访问 MCP 和模型前拒绝', { skip }, async t => {
+    const fake = await setup(t, sockets);
+    const request = await fake.open();
+    const before = fake.calls.length;
+    const body = ask('跨站测试');
+    const blocked = await request('/chat', { ...body, headers: { ...body.headers, 'Sec-Fetch-Site': 'cross-site' } });
+    assert.equal(blocked.status, 403);
+    assert.equal(fake.calls.length, before);
+    assert.equal(fake.contexts.length, 0);
+    const allowed = await request('/chat', { ...body, headers: { ...body.headers, 'Sec-Fetch-Site': 'same-origin' } });
+    assert.equal(allowed.status, 200, await allowed.clone().text());
   });
 }
 

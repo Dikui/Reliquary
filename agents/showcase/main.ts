@@ -9,12 +9,11 @@ try {
   server.on('error', () => {
     console.error(JSON.stringify({ result: 'error', reason: 'listen_failed', message: '展示助手无法监听端口。' }));
     process.exitCode = 1;
-    void app.close();
   });
   server.listen(port, '0.0.0.0');
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {
-      server.close(() => { void app.close(); });
+      server.close();
     });
   }
 } catch (error) {

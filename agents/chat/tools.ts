@@ -84,6 +84,11 @@ export class QueryTools {
     }
   }
 
+  protectLibraryParserSecrets(library: Record<string, unknown>) {
+    const parsers = record(library.shelf_config ?? {}).parsers;
+    if (Array.isArray(parsers)) this.protectSecrets(...parsers.map(parser => String(record(parser).authorization ?? '')));
+  }
+
   async initialize(): Promise<void> {
     if (this.options.useInstructions !== false) {
       this.instructions = this.redact(this.client.instructions ?? '');
@@ -179,8 +184,7 @@ export class QueryTools {
           if (!this.config.libraries.includes(String(library.id))) continue;
           this.libraries.set(String(library.directory ?? library.id), String(library.id));
           this.libraries.set(String(library.id), String(library.id));
-          const parsers = record(library.shelf_config ?? {}).parsers;
-          if (Array.isArray(parsers)) this.protectSecrets(...parsers.map(parser => String(record(parser).authorization ?? '')));
+          this.protectLibraryParserSecrets(library);
         }
       }
       if (name === 'list_follows') {

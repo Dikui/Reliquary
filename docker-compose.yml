@@ -70,8 +70,7 @@ services:
       - path: ./showcase-agent.env
         required: false
     environment:
-      # Default to the display page's selector when showcase-agent.env omits its own.
-      RELIQUARY_SHOWCASE_DEFAULT_LIBRARY: ${RELIQUARY_SHOWCASE_LIBRARY:-}
+      RELIQUARY_SHOWCASE_LIBRARY: ${RELIQUARY_SHOWCASE_LIBRARY:-}
       AGENT_DATA_DIR: /data
       AGENT_PORT: "8790"
     volumes:

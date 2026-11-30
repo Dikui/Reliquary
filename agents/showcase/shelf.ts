@@ -14,7 +14,7 @@ const page = {
 export const shelfSchemas = {
   shelf_find: Type.Object({ q: Type.String({ minLength: 1, maxLength: 512, description: '名称、别名或代码中的字面文本' }), ...page }, closed),
   shelf_query: Type.Object({
-    ancestor_id: Type.Optional(text('产品线、平台或产品的节点 ID')),
+    ancestor_id: Type.Optional(Type.String({ minLength: 1, description: '产品线节点 ID' })),
     sale_statuses: Type.Optional(Type.Array(Type.Object({
       region: Type.Optional(text('区域键')),
       status: Type.Optional(text('销售状态，例如 GA、DEV、Planning、EOM、待定')),
@@ -30,7 +30,7 @@ export const shelfSchemas = {
     document_gaps: Type.Optional(Type.Boolean({ description: '为 true 时只查有资料缺项的型号' })),
     ...page,
   }, closed),
-  shelf_get: Type.Object({ node_id: Type.String({ minLength: 1, description: '已选定的展示节点 ID' }) }, closed),
+  shelf_get: Type.Object({ node_id: Type.String({ minLength: 1, description: '已选定的型号或产品线 ID' }) }, closed),
 };
 
 export function shelfArguments(name: ShelfTool, args: unknown, libraryId: string) {
@@ -49,7 +49,7 @@ const rows = (input: unknown) => Array.isArray(input) ? input.map(row) : [];
 const string = (input: unknown) => typeof input === 'string' ? input : '';
 const bool = (input: unknown) => typeof input === 'boolean' ? input : undefined;
 
-export function resolveLibrary(raw: unknown, selector: string): Library {
+export function resolveLibrary(raw: unknown, selector: string) {
   const libraries = record(raw).libraries;
   if (!Array.isArray(libraries)) throw new QueryError('invalid_response', '未能读取 Reliquary 库列表');
   const enabled = rows(libraries).filter(item => item.shelf_enabled === true && string(item.id));
@@ -57,19 +57,29 @@ export function resolveLibrary(raw: unknown, selector: string): Library {
   const candidates = exact.length ? exact : enabled.filter(item => !selector || item.directory === selector);
   if (!candidates.length) throw new QueryError('library_not_found', '未找到已开启货架的展示库，请检查 RELIQUARY_SHOWCASE_LIBRARY。');
   if (candidates.length !== 1) throw new QueryError('library_ambiguous', '存在多个候选展示库，请配置 RELIQUARY_SHOWCASE_LIBRARY。');
-  const library = candidates[0];
-  return { id: string(library.id), name: string(library.name), regions: rows(row(library.shelf_config).regions)
+  const source = candidates[0];
+  const library: Library = { id: string(source.id), name: string(source.name), regions: rows(row(source.shelf_config).regions)
     .filter(region => string(region.key)).map(region => ({ key: string(region.key), name: string(region.name) })) };
+  return { library, source };
 }
 
 const kinds = ['product_line', 'platform', 'product', 'model'];
-export function visibleNode(raw: unknown, library: Library) {
+export function shelfNode(raw: unknown, library: Library) {
   const entity = row(raw);
   const id = string(entity.id);
   const kind = string(entity.kind);
   if (!id || !kinds.includes(kind) || entity.archived_at || entity.merged_into_id ||
       (entity.library_id !== undefined && entity.library_id !== library.id)) return;
   return { id, name: string(entity.canonical_name), kind };
+}
+
+function visibleNode(raw: unknown, library: Library) {
+  const node = shelfNode(raw, library);
+  if (node?.kind === 'model' || node?.kind === 'product_line') return node;
+}
+
+export function nodeNotFound() {
+  return new QueryError('query_rejected', '展示货架中查不到该节点。');
 }
 
 export function parentId(raw: unknown) {
@@ -111,8 +121,8 @@ function publicModel(raw: unknown, library: Library, hierarchy?: Hierarchy) {
 }
 
 type Projection = {
-  library: Named;
-  regions: Region[];
+  library?: Named;
+  regions?: Region[];
   as_of?: string;
   total?: number;
   truncated?: boolean;
@@ -123,6 +133,11 @@ type Projection = {
 
 export function projectShelf(name: ShelfTool, raw: unknown, library: Library, redact: (value: string) => string, hierarchy?: Hierarchy): Projection {
   const input = record(raw);
+  if (name === 'shelf_find') {
+    const candidates = rows(input.items);
+    const items = candidates.flatMap(entity => visibleNode(entity, library) ?? []);
+    return redactValue({ items, truncated: input.truncated === true || items.length < candidates.length }, redact);
+  }
   const asOf = string(input.as_of);
   const projection: Projection = {
     library: { id: library.id, name: library.name }, regions: library.regions,
@@ -130,13 +145,11 @@ export function projectShelf(name: ShelfTool, raw: unknown, library: Library, re
     ...(typeof input.total === 'number' ? { total: input.total } : {}),
     ...(typeof input.truncated === 'boolean' ? { truncated: input.truncated } : {}),
   };
-  if (name === 'shelf_find') {
-    projection.items = rows(input.items).flatMap(entity => visibleNode(entity, library) ?? []);
-  } else if (name === 'shelf_query') {
+  if (name === 'shelf_query') {
     projection.models = rows(input.items).flatMap(item => publicModel(item, library) ?? []);
   } else {
     const node = visibleNode(input.entity, library);
-    if (!node) throw new QueryError('query_rejected', 'Reliquary 拒绝了本次查询，请核对目标、参数和业务时间');
+    if (!node || input.recorded !== true) throw nodeNotFound();
     if (node.kind === 'model') projection.models = [publicModel(input, library, hierarchy)!];
     else if (node.kind === 'product_line') projection.product_lines = [{ id: node.id, name: node.name }];
   }
