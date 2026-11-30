@@ -18,7 +18,8 @@ function resources(): ResourceLoader {
 回答注明工具返回的 as_of。若没有时点，说明本轮查不到数据时间。筛选后的型号数量用 showcase_query 的 total。列出全部产品线及型号数时直接使用 showcase_overview 的 product_lines 和 model_total。
 留意 truncated。showcase_find 只返回型号和产品线候选，truncated 为真表示候选可能不完整。摘要没有的细节请用 showcase_model 核实。
 有附加条件的销售状态不能说成无条件适用，未提供条件明细时说明无法查证。
-需要地区键或产品线 ID 时，先调用 showcase_overview 获取并使用本轮返回的键或 ID。`;
+需要地区键或产品线 ID 时，先调用 showcase_overview 获取并使用本轮返回的键或 ID。
+销售地区和认证地区是两回事：认证记录有自己的适用地区（常见为 IEC、UL、AU 等），与销售地区键不对应。访客问“在某地区可售且有某认证”时，地区只放在 sale_statuses 中，certification 不填 region；只有访客明确问认证本身适用的地区时才填。筛选结果为 0 时，检查是否多加了条件，去掉后核实再回答。`;
   return {
     getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
     getSkills: () => ({ skills: [], diagnostics: [] }), getPrompts: () => ({ prompts: [], diagnostics: [] }),

@@ -24,7 +24,7 @@ const schemas = {
     }, closed))),
     certification: Type.Optional(Type.Object({
       standard: Type.Optional(Type.String({ description: '精确匹配展示中的认证标准名' })),
-      region,
+      region: Type.Optional(Type.String({ description: '认证本身的适用地区键，与销售地区不同；访客没问认证适用地区时不要填' })),
       status: Type.Optional(Type.String({ description: '展示中的认证状态' })),
     }, closed)),
     document_gaps: Type.Optional(Type.Boolean()),
