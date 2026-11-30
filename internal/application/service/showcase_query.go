@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/lib/pq"
 	apperrors "reliquary/internal/errors"
@@ -80,14 +82,26 @@ func (s *EntityService) ShowcaseQuery(ctx context.Context, selector string, inpu
 	if err != nil {
 		return nil, err
 	}
+	// Callers may pass a region key or its display name; unknown regions fail loudly instead of matching nothing.
+	input.SaleStatuses = slices.Clone(input.SaleStatuses)
+	for i, filter := range input.SaleStatuses {
+		if filter.Region == "" {
+			continue
+		}
+		region, err := showcaseRegion(shelf.Regions, filter.Region)
+		if err != nil {
+			return nil, err
+		}
+		input.SaleStatuses[i].Region = region.Key
+	}
 	result := &types.ShowcaseQueryResult{AsOf: shelf.AsOf, Models: make([]types.ShowcaseModelSummary, 0, limit)}
 	var certRegionName string
 	if cert := input.Certification; cert != nil && cert.Region != nil && *cert.Region != "" {
-		index := slices.IndexFunc(shelf.Regions, func(region types.ShowcaseRegion) bool { return region.Key == *cert.Region })
-		if index == -1 {
-			return result, nil
+		region, err := showcaseRegion(shelf.Regions, *cert.Region)
+		if err != nil {
+			return nil, err
 		}
-		certRegionName = shelf.Regions[index].Name
+		certRegionName = region.Name
 	}
 	for _, model := range shelf.Models {
 		if !showcaseModelMatches(model, input, certRegionName) {
@@ -158,4 +172,19 @@ func (s *EntityService) ShowcaseModel(ctx context.Context, selector, id string) 
 		}
 	}
 	return nil, apperrors.NewNotFoundError("showcase model not found")
+}
+
+// showcaseRegion resolves a region by key or display name, ignoring case and surrounding spaces.
+func showcaseRegion(regions []types.ShowcaseRegion, value string) (types.ShowcaseRegion, error) {
+	want := strings.TrimSpace(value)
+	for _, region := range regions {
+		if strings.EqualFold(region.Key, want) || strings.EqualFold(region.Name, want) {
+			return region, nil
+		}
+	}
+	keys := make([]string, 0, len(regions))
+	for _, region := range regions {
+		keys = append(keys, region.Key+"("+region.Name+")")
+	}
+	return types.ShowcaseRegion{}, apperrors.NewBadRequestError("unknown region " + strconv.Quote(want) + "; use one of: " + strings.Join(keys, ", "))
 }
