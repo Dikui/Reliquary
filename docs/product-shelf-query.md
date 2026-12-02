@@ -2,15 +2,17 @@
 
 界面与外部 agent 使用同一组 `EntityService.ShelfFind`、`ShelfGet`、`ShelfQuery` 读取服务。HTTP 路径位于 `/api/v1`，沿用本机访问与 API Key 规则，响应包装为 `{"success":true,"data":...}`。本组接口不写业务数据；写入使用[货架变更集](product-shelf-changesets.md)。
 
-MCP 分别提供 `shelf_find`、`shelf_get`、`shelf_query`，均为只读工具。三个工具必传 `library_id`；find 的其他参数为 `q`、`limit`、`offset`，get 为 `node_id`、可选 `combination` 对象和 `as_of`，query 的其他参数与下述 JSON 筛选相同。返回与 HTTP 的 `data` 相同，同时提供结构化结果与 JSON 文本。调用前可通过 `reliquary_guide` 的 `shelf-expert` 流程读取[货架专家说明](../skills/reliquary/workflows/shelf-expert.md)。
+MCP 分别提供 `shelf_find`、`shelf_get`、`shelf_query`，均为只读工具。三个工具必传 `library_id`，find 的其他参数为 `q`、`limit`、`offset`，get 为 `node_id`、可选 `combination` 对象和 `as_of`，query 的主筛选参数见下文。MCP 同时提供结构化结果与 JSON 文本，默认的 `shelf_query` 使用精简字段。调用前可通过 `reliquary_guide` 的 `shelf-expert` 流程读取[货架专家说明](../skills/reliquary/workflows/shelf-expert.md)。
 
 ## 补充规范
 
-不传 `node_id` 时另返回 `import_fields`，按文件种类列出可映射列、键、必填及工作表字段，与方案校验同源；字段说明见[导入方案](product-shelf-import.md#导入方案)。节点请求省略此元数据。
+只读 MCP 工具 `shelf_guide` 必传 `library_id`，可选 `scope`。只查询、筛选时传 `scope=query`。该模式返回 `library_id`、`library_updated_at`、`as_of` 和 `values`，其中包括 `kinds`、`fields`、`regions`、`markets`、`stages`、`module_types`、`standards`、`sale_statuses`，以及只含 `id`、`canonical_name` 的 `product_lines`。查询模式必须省略 `node_id`。
 
-维护货架前调用只读 MCP 工具 `shelf_guide`，必传 `library_id`，可选 `node_id`。本工具只通过 MCP 提供，与其他货架工具一样同时返回结构化 JSON 和 JSON 文本。
+补充或维护货架前读取全量指南，省略 `scope` 或传 `scope=full`。全量模式可选 `node_id`。工具同时返回结构化 JSON 和 JSON 文本。
 
 返回 `library_id`、`library_updated_at`、`as_of`、`max_file_bytes`、`rules`、`values`、`import_plans`，指定节点时另带 `gaps`。所有动态内容在同一只读数据库快照中读取，固定规则来自[嵌入的补充规范](../skills/reliquary/reference/shelf-supplement.md)。工具不保存提议或修改配置。
+
+全量模式不指定节点时另返回 `import_fields`，按文件种类列出可映射列、键、必填及工作表字段，与方案校验同源。字段说明见[导入方案](product-shelf-import.md#导入方案)。
 
 `values` 包含当前库的类别及父类别 `kinds`、活动产品线 `product_lines`、区域 `regions`（键、原显示名及可选 `aliases`）、独立市场 `markets`、按数组顺序排列的阶段 `stages`、部件类型 `module_types`、标准及明确别名 `standards`、固定可售状态 `sale_statuses`、资料要求清单汇总 `requirement_lists` 和库内字段定义 `fields`。名称保留原写法，键和 ID 用于提交。
 
@@ -108,6 +110,17 @@ Excel 工作表名称的非法字符、长度、保留名称及重名按格式�
 
 `detail` 控制每项详略，默认 `summary`，响应顶层 `detail` 回显本次取值。`summary` 每项只含 `entity`（保留名称、类别、代码、别名与 `description`，`attributes` 置空）、`current_stage`、`recorded`、`as_of`、`matching_conditions`、`partial_options`，以及本次筛选检查过的 `facts`：所筛区域的可售状态（未给区域时为全部区域）、所筛参数字段的取值、能与其他筛选在同一可行组合下命中的认证；每条事实保留条件、来自部件或上层标记与来源证据。不返回 `shelf`，即资料清单、其他文件、组成、完整认证与参数表。`full` 每项返回与 `GET /shelf/nodes/:node_id` 相同的完整详情，体积随型号和资料数线性增长，只在确需逐项资料清单时少量使用。货架导出与节点缺口在服务内部读取完整详情，不受此参数影响。
 
+### MCP summary 字段
+
+HTTP 继续使用上述响应字段。MCP 的 `detail=full` 继续返回完整详情，`detail=summary` 使用以下字段：
+
+- 每项返回 `entity`、`current_stage`、`recorded`、`partial_options`、`facts`。`matching_conditions` 在至少一组含条件时返回，省略表示各组都为空。业务时间取顶层的 `as_of`。
+- `entity` 返回 `id`、`canonical_name`、`kind`、`kind_label`、`description`。非空时附上 `code`。至少有一个别名不同于 `canonical_name` 时才返回 `aliases`。
+- 每条 `fact` 返回 `field`、`value`、`conditions`、`partial_options`、`origin`、`origin_label`。非空时附上 `relation_id`、`region_name`。`entity_id` 仅在非空且不同于所在型号 ID 时返回，逐条列认证时用它去重。`evidence` 只含原样的 `source`，需要日志、快照、生效时间、记录时间或修订号时，对选中型号调用 `shelf_get`。
+- 顶层字段沿用现有查询响应，包括 `items`、`total`、`truncated`、`as_of`、`detail` 和按条件返回的 `parameter_missing`、`facets`、`certification_total`。筛选前用 `shelf_guide` 的 `scope=query` 读取参数字段键与产品线 ID。
+
+### 筛选与统计
+
 `facets=true` 时响应另含 `facets`，在全部命中型号上统计，不受分页影响，用于追问模糊目标时给出选项与型号数：
 
 - `sale_statuses`：每个区域和状态的型号数 `models`；`conditional_models` 为该区域状态所有记录都只适用于部分选配的型号数。
@@ -126,7 +139,7 @@ Excel 工作表名称的非法字符、长度、保留名称及重名按格式�
 标准按规范名、明确别名或键匹配；未知标准返回零条。进度按原写法精确匹配。认证地区 `certification.region` 按本库配置区域键精确筛选，非空名称、别名或未知键会被拒绝。认证地区与可售状态使用同一套区域键，认证不推导可售状态。可用 `{"certification":{"status":"delayed"}}` 查询有延期认证的型号，或用 `date_conflict` 查询实际取证日期待核对的型号。
 
 - HTTP `POST /libraries/:id/shelf/query`：省略 `certification.region` 表示不限地区，显式传 `""` 只匹配不分地区的认证。省略 `certification.progress` 表示不限进度，显式传 `""` 只匹配无进度的认证。`as_of` 省略时用当前时间，传入空字符串会报错。
-- MCP `shelf_query`：可选字符串去首尾空白后为空等同省略；空的 `as_of` 用当前时间，空的 `certification.region` 或 `certification.progress` 不筛该字段。只查不分地区的认证时传 `{"certification":{"no_region":true}}`，不能与非空 `region` 同用。`shelf_get` 的空 `as_of` 同样用当前时间，`shelf_guide` 的空 `node_id` 读取库级指南。认证写入时空 `region` 仍表示不分地区。
+- MCP `shelf_query`：可选字符串去首尾空白后为空等同省略；空的 `as_of` 用当前时间，空的 `certification.region` 或 `certification.progress` 不筛该字段。只查不分地区的认证时传 `{"certification":{"no_region":true}}`，不能与非空 `region` 同用。`shelf_get` 的空 `as_of` 同样用当前时间，`shelf_guide` 在全量模式下的空 `node_id` 读取库级指南。认证写入时空 `region` 仍表示不分地区。
 
 状态表也可省略状态筛选项的 `region` 表示任一区域，或只给 `region` 表示该区域的任意已记录状态。`planned_eom:true/false` 筛选计划退市标记，仍与其他条件在同一选配组合上求交。`no_record:true` 表示指定区域完全没有记录；省略区域时表示没有任何区域记录，不表示任意一格为空，也不把部分选配无记录推断为整格无记录。`no_record` 不能与 `status` 或 `planned_eom` 同时指定。HTTP 拒绝空筛选项；MCP 跳过归一化后全空的区域状态、参数或组成项，有部分值的项仍按原规则校验。
 

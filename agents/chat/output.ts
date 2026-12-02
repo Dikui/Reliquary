@@ -193,7 +193,7 @@ export class OutputProjector {
   private libraryFields = new Map<string, RecordValue[]>();
   constructor(private libraries: string[], readonly redact: (text: string) => string) {}
 
-  project(tool: string, value: unknown): { data: Json; warnings: string[] } {
+  project(tool: string, value: unknown, library = ''): { data: Json; warnings: string[] } {
     const warnings = new Set<string>();
     if (tool === 'list_libraries') {
       const rows = record(value).libraries;
@@ -217,7 +217,7 @@ export class OutputProjector {
     }
     const shape = outputs[tool];
     const data = !shape || ['shelf_guide', 'shelf_changeset'].includes(tool)
-      ? this.generic(value, warnings) : this.visit(value, shape, '', warnings);
+      ? this.generic(value, warnings) : this.visit(value, shape, library, warnings);
     return { data: data ?? null, warnings: [...warnings] };
   }
 

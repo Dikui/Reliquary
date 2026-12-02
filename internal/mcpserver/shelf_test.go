@@ -11,27 +11,33 @@ import (
 	"reliquary/internal/types"
 )
 
-func TestShelfQueryNormalizesOptionalStrings(testRun *testing.T) {
-	ctx, cancel := context.WithTimeout(testRun.Context(), 5*time.Second)
-	defer cancel()
+func shelfQueryClient(t *testing.T, query func(context.Context, string, types.ShelfQueryRequest) (*types.ShelfQueryResult, error)) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
 	implementation := &mcp.Implementation{Name: "shelf test", Version: "1"}
 	server := mcp.NewServer(implementation, nil)
+	registerShelfQueryTool(server, query)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = serverSession.Close() })
+	client, err := mcp.NewClient(implementation, nil).Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestShelfQueryNormalizesOptionalStrings(testRun *testing.T) {
 	requests := make(chan types.ShelfQueryRequest, 1)
-	registerShelfQueryTool(server, func(_ context.Context, _ string, request types.ShelfQueryRequest) (*types.ShelfQueryResult, error) {
+	client := shelfQueryClient(testRun, func(_ context.Context, _ string, request types.ShelfQueryRequest) (*types.ShelfQueryResult, error) {
 		requests <- request
 		return &types.ShelfQueryResult{}, nil
 	})
-	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	serverSession, err := server.Connect(ctx, serverTransport, nil)
-	require.NoError(testRun, err)
-	defer serverSession.Close()
-	client, err := mcp.NewClient(implementation, nil).Connect(ctx, clientTransport, nil)
-	require.NoError(testRun, err)
-	defer client.Close()
 
 	call := func(testRun *testing.T, input string) *mcp.CallToolResult {
 		testRun.Helper()
-		result, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "shelf_query", Arguments: json.RawMessage(input)})
+		result, err := client.CallTool(testRun.Context(), &mcp.CallToolParams{Name: "shelf_query", Arguments: json.RawMessage(input)})
 		require.NoError(testRun, err)
 		return result
 	}
@@ -77,4 +83,54 @@ func TestShelfQueryNormalizesOptionalStrings(testRun *testing.T) {
 			require.Empty(testRun, requests)
 		})
 	}
+}
+
+// Small spec, ADR 0032: summary preserves conditional matches and the source
+// of a shared certification, with optional fields omitted on plain models.
+func TestShelfQuerySummaryKeepsConditionalMatchesAndSource(t *testing.T) {
+	at := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC)
+	client := shelfQueryClient(t, func(context.Context, string, types.ShelfQueryRequest) (*types.ShelfQueryResult, error) {
+		return &types.ShelfQueryResult{AsOf: at, Detail: types.ShelfQueryDetailSummary, Total: 2, CertificationTotal: new(int64(1)), Items: []types.ShelfQueryItem{
+			{
+				ShelfNodeDetail: types.ShelfNodeDetail{
+					Entity: types.Entity{ID: "one", CanonicalName: "Model One", Kind: "model", KindLabel: "产品型号", Aliases: []string{"Model One"}},
+					AsOf:   at, Recorded: true,
+				},
+				MatchingConditions: [][]types.ShelfCondition{{}, {}},
+			},
+			{
+				ShelfNodeDetail: types.ShelfNodeDetail{
+					Entity: types.Entity{ID: "two", CanonicalName: "Model Two", Kind: "model", KindLabel: "产品型号", Description: "Compact", Code: "M2", Aliases: []string{"Model Two", "Second"}},
+					AsOf:   at, Recorded: true,
+					Facts: []types.ShelfFact{{
+						EntityID: "cert", RelationID: "relation", Field: "certification", Value: map[string]any{"standard_name": "Standard"},
+						Conditions:     []types.ShelfCondition{{ModuleType: "battery", PartIDs: []string{"part"}}},
+						PartialOptions: true, Origin: "component", OriginLabel: "来自部件", RegionName: "Europe",
+						Evidence: types.ShelfEvidence{Source: types.OperationSource{Type: "import", ImportBatchID: "batch", FileName: "cert.xlsx", Cells: []string{"A2"}},
+							SnapshotID: "snapshot", OperationLogID: "log", ChangesetID: "change", EffectiveAt: at, RecordedAt: at},
+					}},
+				},
+				MatchingConditions: [][]types.ShelfCondition{{}, {{ModuleType: "battery", PartIDs: []string{"part"}}}},
+				CurrentStage:       "draft",
+			},
+		}}, nil
+	})
+	result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "shelf_query", Arguments: map[string]any{"library_id": "library", "detail": "summary"}})
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%+v", result.Content)
+	const expected = `{
+		"total":2,"truncated":false,"as_of":"2026-11-07T00:00:00Z","detail":"summary","certification_total":1,
+		"items":[
+			{"entity":{"id":"one","canonical_name":"Model One","kind":"model","kind_label":"产品型号","description":""},
+			 "current_stage":"","recorded":true,"partial_options":false,"facts":[]},
+			{"entity":{"id":"two","canonical_name":"Model Two","kind":"model","kind_label":"产品型号","description":"Compact","code":"M2","aliases":["Model Two","Second"]},
+			 "current_stage":"draft","recorded":true,"partial_options":false,"matching_conditions":[[],[{"module_type":"battery","part_ids":["part"]}]],
+			 "facts":[{"field":"certification","value":{"standard_name":"Standard"},"conditions":[{"module_type":"battery","part_ids":["part"]}],
+			 "partial_options":true,"origin":"component","origin_label":"来自部件","entity_id":"cert","relation_id":"relation","region_name":"Europe",
+			 "evidence":{"source":{"type":"import","import_batch_id":"batch","file_name":"cert.xlsx","cells":["A2"]}}}]}
+		]}`
+	data, err := json.Marshal(result.StructuredContent)
+	require.NoError(t, err)
+	require.JSONEq(t, expected, string(data))
+	require.JSONEq(t, expected, result.Content[0].(*mcp.TextContent).Text)
 }

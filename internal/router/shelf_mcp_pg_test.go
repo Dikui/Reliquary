@@ -3,10 +3,14 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -441,6 +445,182 @@ func TestShelfMCPQueryReturnsCountAndMatchingConditions(t *testing.T) {
 	require.True(t, result.Items[0].PartialOptions)
 	require.NotEmpty(t, result.Items[0].MatchingConditions)
 	require.Equal(t, at, result.AsOf.Format(time.RFC3339Nano))
+}
+
+// Medium spec, ADR 0032: the MCP summary fits a batch of parameter matches
+// while full MCP reads and HTTP summaries retain the complete evidence.
+func TestShelfMCPQuerySlimSummaryPreservesFullAndHTTP(t *testing.T) {
+	f, library, nodes := shelfModelSetup(t)
+	path := "/libraries/" + library.ID
+	library.EntitySchema.Fields = append(library.EntitySchema.Fields, types.EntityFieldDefinition{
+		Key: "energy", Name: "Energy", Type: "number", Kinds: []string{"model"}, ProductLineIDs: []string{shelfNode(nodes, "line")},
+	})
+	f.request(http.MethodPut, path, map[string]any{"entity_schema": library.EntitySchema}, http.StatusOK, nil)
+
+	const modelCount = 20
+	operations := make([]types.ShelfOperation, 0, 2*modelCount)
+	for i := range modelCount {
+		id := fmt.Sprintf("m%02d", i)
+		model := &types.ManagedEntityInput{Name: fmt.Sprintf("Model %02d", i), Kind: "model"}
+		if i == 0 {
+			model.Code, model.Description, model.Aliases = "M00", "Compact", []string{"First model"}
+		}
+		operations = append(operations,
+			types.ShelfOperation{ID: id, Type: "create_entity", Entity: model},
+			types.ShelfOperation{ID: id + "_parent", Type: "save_relation", Relation: &types.ManagedRelationInput{
+				SubjectID: "$" + id, ObjectID: shelfNode(nodes, "product"), RelationType: "belongs_to",
+			}},
+		)
+	}
+	source := types.OperationSource{Type: "agent", AgentName: "Synthetic expert"}
+	var models types.ShelfChangeset
+	f.request(http.MethodPost, path+"/shelf/changesets", types.ShelfChangesetInput{Source: source, Confirmed: true, Operations: operations}, http.StatusCreated, &models)
+
+	operations = operations[:0]
+	for i := range modelCount {
+		id := fmt.Sprintf("m%02d", i)
+		parameters := map[string][]types.ShelfParameterValue{"energy": {{Value: 50 + i}}}
+		operations = append(operations, types.ShelfOperation{
+			ID: id, Type: "set_parameter_values", EntityID: shelfNode(models, id), Revision: 1, ParameterValues: &parameters,
+		})
+	}
+	belowRange := map[string][]types.ShelfParameterValue{"energy": {{Value: 9}}}
+	operations = append(operations, types.ShelfOperation{
+		ID: "below", Type: "set_parameter_values", EntityID: shelfNode(nodes, "single"), Revision: 1, ParameterValues: &belowRange,
+	})
+	var saved types.ShelfChangeset
+	f.request(http.MethodPost, path+"/shelf/changesets", types.ShelfChangesetInput{Source: source, Confirmed: true, Operations: operations}, http.StatusCreated, &saved)
+
+	client := f.connect(t, "2025-11-25")
+	filters := map[string]any{
+		"as_of": time.Now().UTC(), "parameters": []types.ShelfParameterFilter{{Field: "energy", Min: new(float64(50))}}, "facets": true,
+	}
+	input := maps.Clone(filters)
+	input["library_id"] = library.ID
+	response, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "shelf_query", Arguments: input})
+	require.NoError(t, err)
+	require.False(t, response.IsError, "%+v", response.Content)
+	require.Len(t, response.Content, 1)
+	summaryText := response.Content[0].(*mcp.TextContent).Text
+	wire, err := json.Marshal(response.StructuredContent)
+	require.NoError(t, err)
+	require.JSONEq(t, string(wire), summaryText)
+	var summary, httpResult map[string]any
+	require.NoError(t, json.Unmarshal(wire, &summary))
+	itemsJSON, err := json.Marshal(summary["items"])
+	require.NoError(t, err)
+	require.LessOrEqual(t, utf8.RuneCountInString(string(itemsJSON)), 400*modelCount, "summary items average at most 400 characters")
+	f.request(http.MethodPost, path+"/shelf/query", filters, http.StatusOK, &httpResult)
+	require.Equal(t, "summary", summary["detail"])
+	require.EqualValues(t, modelCount, summary["total"])
+	require.False(t, summary["truncated"].(bool))
+	require.NotEmpty(t, summary["as_of"])
+	require.NotEmpty(t, summary["facets"])
+	require.Equal(t, []any{map[string]any{"field": "energy", "name": "Energy", "models": float64(1)}}, summary["parameter_missing"])
+	summaryItems, httpItems := summary["items"].([]any), httpResult["items"].([]any)
+	require.Len(t, summaryItems, modelCount)
+	require.Len(t, httpItems, modelCount)
+	delete(summary, "items")
+	delete(httpResult, "items")
+	require.Equal(t, httpResult, summary, "the top-level query result stays consistent with HTTP")
+
+	entityKeys := []string{"id", "canonical_name", "kind", "kind_label", "description"}
+	for i, raw := range summaryItems {
+		item := raw.(map[string]any)
+		require.ElementsMatch(t, []string{"entity", "current_stage", "recorded", "partial_options", "facts"}, slices.Collect(maps.Keys(item)))
+		entity := item["entity"].(map[string]any)
+		wantKeys := entityKeys
+		if i == 0 {
+			wantKeys = append(slices.Clone(entityKeys), "code", "aliases")
+			require.Equal(t, "M00", entity["code"])
+			require.Contains(t, entity["aliases"], "First model")
+			require.Equal(t, "Compact", entity["description"])
+		}
+		require.ElementsMatch(t, wantKeys, slices.Collect(maps.Keys(entity)))
+		require.Equal(t, shelfNode(models, fmt.Sprintf("m%02d", i)), entity["id"])
+		require.Equal(t, true, item["recorded"])
+		facts := item["facts"].([]any)
+		require.Len(t, facts, 1)
+		fact := facts[0].(map[string]any)
+		require.ElementsMatch(t, []string{"field", "value", "conditions", "partial_options", "origin", "origin_label", "evidence"}, slices.Collect(maps.Keys(fact)))
+		require.Equal(t, "energy", fact["field"])
+		require.EqualValues(t, 50+i, fact["value"])
+		require.Equal(t, map[string]any{"source": map[string]any{"type": source.Type, "agent_name": source.AgentName}}, fact["evidence"])
+	}
+
+	httpItem := httpItems[0].(map[string]any)
+	httpEntity := httpItem["entity"].(map[string]any)
+	require.Equal(t, library.ID, httpEntity["library_id"])
+	require.Contains(t, httpEntity, "space_id")
+	require.Contains(t, httpEntity, "revision")
+	require.Contains(t, httpEntity, "created_at")
+	require.Contains(t, httpItem, "matching_conditions")
+	require.Equal(t, summary["as_of"], httpItem["as_of"])
+	httpFact := httpItem["facts"].([]any)[0].(map[string]any)
+	require.Equal(t, httpEntity["id"], httpFact["entity_id"])
+	evidence := httpFact["evidence"].(map[string]any)
+	require.Equal(t, saved.ID, evidence["changeset_id"])
+	for _, key := range []string{"snapshot_id", "operation_log_id", "effective_at", "recorded_at"} {
+		require.NotEmpty(t, evidence[key], key)
+	}
+
+	input["detail"], input["limit"] = "full", 1
+	var full types.ShelfQueryResult
+	mcpCall(t, client, "shelf_query", input, &full)
+	require.Equal(t, "full", full.Detail)
+	require.EqualValues(t, modelCount, full.Total)
+	require.Len(t, full.Items, 1)
+	row := full.Items[0]
+	require.NotNil(t, row.Shelf)
+	require.NotEmpty(t, row.Entity.Attributes)
+	require.Equal(t, library.ID, row.Entity.LibraryID)
+	require.NotZero(t, row.Entity.SpaceID)
+	require.NotZero(t, row.Entity.Revision)
+	require.False(t, row.Entity.CreatedAt.IsZero())
+	require.Equal(t, full.AsOf, row.AsOf)
+	var parameter *types.ShelfFact
+	for _, fact := range row.Facts {
+		if fact.Field == "energy" {
+			parameter = &fact
+			break
+		}
+	}
+	require.NotNil(t, parameter)
+	require.Equal(t, row.Entity.ID, parameter.EntityID)
+	require.Equal(t, saved.ID, parameter.Evidence.ChangesetID)
+	require.Equal(t, evidence["snapshot_id"], parameter.Evidence.SnapshotID)
+	require.Equal(t, evidence["operation_log_id"], parameter.Evidence.OperationLogID)
+}
+
+// Medium spec, ADR 0032: selecting a guide scope controls the returned
+// maintenance data, and query scope cannot select a node.
+func TestShelfMCPGuideQueryScopeProjectsLookupValues(t *testing.T) {
+	f, library, nodes := shelfModelSetup(t)
+	client := f.connect(t, "2025-11-25")
+	var defaults, full, query map[string]any
+	mcpCall(t, client, "shelf_guide", map[string]any{"library_id": library.ID}, &defaults)
+	require.NotEmpty(t, defaults["rules"])
+	require.NotEmpty(t, defaults["import_fields"])
+	require.Contains(t, defaults, "import_plans")
+	mcpCall(t, client, "shelf_guide", map[string]any{"library_id": library.ID, "scope": "full"}, &full)
+	delete(defaults, "as_of")
+	delete(full, "as_of")
+	require.Equal(t, defaults, full)
+
+	mcpCall(t, client, "shelf_guide", map[string]any{"library_id": library.ID, "scope": "query"}, &query)
+	require.ElementsMatch(t, []string{"library_id", "library_updated_at", "as_of", "values"}, slices.Collect(maps.Keys(query)))
+	require.Equal(t, library.ID, query["library_id"])
+	require.Equal(t, defaults["library_updated_at"], query["library_updated_at"])
+	require.NotEmpty(t, query["as_of"])
+	values, fullValues := query["values"].(map[string]any), defaults["values"].(map[string]any)
+	lookupKeys := []string{"kinds", "fields", "regions", "markets", "stages", "module_types", "standards", "sale_statuses"}
+	require.ElementsMatch(t, append(slices.Clone(lookupKeys), "product_lines"), slices.Collect(maps.Keys(values)))
+	for _, key := range lookupKeys {
+		require.Equal(t, fullValues[key], values[key], key)
+	}
+	require.Equal(t, []any{map[string]any{"id": shelfNode(nodes, "line"), "canonical_name": "Synthetic line"}}, values["product_lines"])
+	rejected := shelfMCPError(t, client, "shelf_guide", map[string]any{"library_id": library.ID, "scope": "query", "node_id": shelfNode(nodes, "model")})
+	require.Contains(t, rejected.Content[0].(*mcp.TextContent).Text, "scope=query cannot be combined with node_id")
 }
 
 // Status questions over MCP: any region (region omitted), planned retirement and
