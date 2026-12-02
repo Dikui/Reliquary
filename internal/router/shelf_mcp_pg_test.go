@@ -97,6 +97,160 @@ func TestShelfMCPSubmitWithoutConfirmationPersistsOnlyProposal(t *testing.T) {
 	}
 }
 
+const (
+	shelfMCPParserSecret = "synthetic-parser-secret"
+	shelfMCPParserURL    = "https://example.org/parse?token=synthetic-url-secret"
+)
+
+func shelfMCPParserFixture(t *testing.T) (*managedNamesFixture, types.Library, *mcp.ClientSession) {
+	t.Helper()
+	f, library := newProductShelfFixture(t)
+	shelfParserSettings(f, &library, map[string]any{
+		"default_parser": "external",
+		"parsers": []types.ShelfParser{{
+			Key: "external", Name: "External parser", Type: "http", URL: shelfMCPParserURL,
+			Authorization: shelfMCPParserSecret, TimeoutSeconds: 30, Concurrency: 1,
+		}},
+		"parser_rules":   []types.ShelfParserRule{{ParserKey: "external", Extension: ".pdf"}},
+		"max_file_bytes": 8 << 20,
+		"regions":        []types.ShelfOption{{Key: "eu", Name: "Europe"}},
+	})
+	f.request(http.MethodGet, "/libraries/"+library.ID, nil, http.StatusOK, &library)
+	require.Len(t, library.ShelfConfig.Parsers, 1)
+	require.Equal(t, shelfMCPParserSecret, library.ShelfConfig.Parsers[0].Authorization)
+	require.Equal(t, shelfMCPParserURL, library.ShelfConfig.Parsers[0].URL)
+	return f, library, f.connect(t, "2025-11-25")
+}
+
+func shelfMCPConfigureOperation(library types.Library, patch map[string]any) map[string]any {
+	return map[string]any{
+		"id": "settings", "type": "configure_shelf", "library_updated_at": library.UpdatedAt, "library": patch,
+	}
+}
+
+func shelfMCPSettingsSubmitArgs(library types.Library, operation map[string]any) map[string]any {
+	return map[string]any{
+		"library_id": library.ID, "source": map[string]string{"type": "agent", "agent_name": "Synthetic assistant"},
+		"operations": []any{operation},
+	}
+}
+
+func shelfMCPSettingsResult(t *testing.T, result *mcp.CallToolResult) []byte {
+	t.Helper()
+	raw, err := json.Marshal(result.StructuredContent)
+	require.NoError(t, err)
+	require.Len(t, result.Content, 1)
+	body := result.Content[0].(*mcp.TextContent).Text
+	require.JSONEq(t, string(raw), body)
+	require.NotContains(t, body, shelfMCPParserSecret)
+	require.NotContains(t, body, shelfMCPParserURL)
+	require.NotContains(t, body, "synthetic-url-secret")
+	require.NotRegexp(t, `"(authorization|url)"\s*:`, body)
+	return raw
+}
+
+func shelfMCPSubmitSettings(t *testing.T, client *mcp.ClientSession, arguments map[string]any) types.ShelfChangeset {
+	t.Helper()
+	result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "shelf_submit", Arguments: arguments})
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%+v", result)
+	var changeset types.ShelfChangeset
+	require.NoError(t, json.Unmarshal(shelfMCPSettingsResult(t, result), &changeset))
+	return changeset
+}
+
+// Medium spec, ADR 0032: passing only the business configuration preserves the
+// complete parser settings on confirmation and keeps credentials out of MCP.
+func TestShelfMCPConfigurePreservesOmittedParserSettings(t *testing.T) {
+	f, library, client := shelfMCPParserFixture(t)
+	regions := []types.ShelfOption{{Key: "eu", Name: "Europe"}, {Key: "jp", Name: "Japan"}}
+	operation := shelfMCPConfigureOperation(library, map[string]any{"shelf_config": map[string]any{"regions": regions}})
+	draft := shelfMCPSubmitSettings(t, client, shelfMCPSettingsSubmitArgs(library, operation))
+	require.Equal(t, "pending", draft.Status)
+
+	confirmed := shelfMCPSubmitSettings(t, client, map[string]any{
+		"library_id": library.ID, "changeset_id": draft.ID, "revision": draft.Revision, "confirmed": true,
+		"decisions": []map[string]string{{"item_id": "settings", "action": "apply"}},
+	})
+	require.Equal(t, "confirmed", confirmed.Status)
+	for _, response := range []types.ShelfChangeset{draft, confirmed} {
+		require.Len(t, response.Items, 1)
+		item := response.Items[0]
+		require.Equal(t, "External parser", item.Operation.Library.ShelfConfig.Parsers[0].Name)
+		require.Contains(t, string(item.Before), "External parser")
+		require.Contains(t, string(item.After), "External parser")
+	}
+	var saved types.Library
+	f.request(http.MethodGet, "/libraries/"+library.ID, nil, http.StatusOK, &saved)
+	expected := library.ShelfConfig
+	expected.Regions = regions
+	require.Equal(t, expected, saved.ShelfConfig)
+
+	guide, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "shelf_guide", Arguments: map[string]string{"library_id": library.ID}})
+	require.NoError(t, err)
+	require.False(t, guide.IsError, "%+v", guide)
+	require.Contains(t, string(shelfMCPSettingsResult(t, guide)), "Japan")
+}
+
+// Medium spec, ADR 0032: explicit empty parsers replace the complete group.
+func TestShelfMCPConfigureClearsExplicitEmptyParserGroup(t *testing.T) {
+	f, library, client := shelfMCPParserFixture(t)
+	operation := shelfMCPConfigureOperation(library, map[string]any{"shelf_config": map[string]any{
+		"regions": library.ShelfConfig.Regions, "parsers": []types.ShelfParser{},
+	}})
+	args := shelfMCPSettingsSubmitArgs(library, operation)
+	args["confirmed"] = true
+	result := shelfMCPSubmitSettings(t, client, args)
+	require.Equal(t, "confirmed", result.Status)
+	var saved types.Library
+	f.request(http.MethodGet, "/libraries/"+library.ID, nil, http.StatusOK, &saved)
+	require.Empty(t, saved.ShelfConfig.Parsers)
+	require.Empty(t, saved.ShelfConfig.DefaultParser)
+	require.Empty(t, saved.ShelfConfig.ParserRules)
+	require.Equal(t, library.ShelfConfig.MaxFileBytes, saved.ShelfConfig.MaxFileBytes)
+}
+
+// Medium spec, ADR 0032: supplying one group member uses the normal group validation.
+func TestShelfMCPConfigureRejectsParserGroupWithoutDefault(t *testing.T) {
+	f, library, client := shelfMCPParserFixture(t)
+	operation := shelfMCPConfigureOperation(library, map[string]any{"shelf_config": map[string]any{
+		"regions": library.ShelfConfig.Regions, "parsers": library.ShelfConfig.Parsers,
+	}})
+	args := shelfMCPSettingsSubmitArgs(library, operation)
+	args["confirmed"] = true
+	args["decisions"] = []map[string]string{{"item_id": "settings", "action": "apply"}}
+	result := shelfMCPError(t, client, "shelf_submit", args)
+	require.Contains(t, string(shelfMCPSettingsResult(t, result)), "default parser must reference a configured parser")
+
+	var saved types.Library
+	f.request(http.MethodGet, "/libraries/"+library.ID, nil, http.StatusOK, &saved)
+	require.Equal(t, library.ShelfConfig, saved.ShelfConfig)
+}
+
+// Medium spec, ADR 0032: replacements preserve an omitted parser group and
+// accept an explicit zero max_file_bytes independently.
+func TestShelfMCPConfigureReplacementAppliesParserPreservationRule(t *testing.T) {
+	f, library, client := shelfMCPParserFixture(t)
+	draft := shelfMCPSubmitSettings(t, client, shelfMCPSettingsSubmitArgs(library,
+		shelfMCPConfigureOperation(library, map[string]any{"description": "Initial proposal"})))
+	require.Nil(t, draft.Items[0].Operation.Library.ShelfConfig)
+
+	replacement := shelfMCPConfigureOperation(library, map[string]any{"shelf_config": map[string]any{
+		"regions": library.ShelfConfig.Regions, "max_file_bytes": 0,
+	}})
+	confirmed := shelfMCPSubmitSettings(t, client, map[string]any{
+		"library_id": library.ID, "changeset_id": draft.ID, "revision": draft.Revision, "confirmed": true,
+		"decisions": []map[string]any{{"item_id": "settings", "action": "replace", "replacement": replacement}},
+	})
+	require.Equal(t, "confirmed", confirmed.Status)
+	require.Equal(t, "External parser", confirmed.Items[0].Operation.Library.ShelfConfig.Parsers[0].Name)
+	var saved types.Library
+	f.request(http.MethodGet, "/libraries/"+library.ID, nil, http.StatusOK, &saved)
+	expected := library.ShelfConfig
+	expected.MaxFileBytes = 0
+	require.Equal(t, expected, saved.ShelfConfig)
+}
+
 // Medium spec, task 25: the MCP operation contract accepts the same nonblocking
 // column feedback as HTTP and requires an explicit acknowledgement decision.
 func TestShelfMCPSubmitAcknowledgesUnmappedColumnNotice(t *testing.T) {

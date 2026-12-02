@@ -43,8 +43,20 @@ func TestLibraryCatalogHTTPAndMCP(t *testing.T) {
 	mcpCall(t, client, "list_libraries", map[string]any{}, &result)
 	require.Len(t, result.Libraries, 5)
 	for i, library := range result.Libraries {
-		for _, field := range []string{"id", "directory", "name", "template", "description", "collect_content", "exclude_content", "review_criteria", "deduplication_rule", "content_types", "feed_enabled"} {
-			require.Equal(t, body.Data[i][field], library[field], field)
+		httpLibrary := body.Data[i]
+		require.Len(t, library, 7)
+		for _, field := range []string{"id", "directory", "name", "description", "entry_count", "shelf_enabled"} {
+			require.Equal(t, httpLibrary[field], library[field], field)
+		}
+		names := []any{}
+		for _, item := range httpLibrary["content_types"].([]any) {
+			names = append(names, item.(map[string]any)["name"])
+		}
+		require.Equal(t, names, library["content_types"])
+		var detail map[string]any
+		mcpCall(t, client, "get_library", map[string]any{"library": library["directory"]}, &detail)
+		for _, field := range []string{"id", "directory", "name", "description", "collect_content", "exclude_content", "review_criteria", "deduplication_rule", "content_types", "feed_enabled"} {
+			require.Equal(t, httpLibrary[field], detail[field], field)
 		}
 	}
 	created := personalRequest(t, f.router, http.MethodPost, "/api/v1/libraries", `{"directory":"custom-docs","name":"Notes"}`, f.key, true)

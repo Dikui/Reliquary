@@ -10,7 +10,7 @@ import { lockDataDir, type ChannelScope } from './store.js';
 import { connectQueryTools, safeFailure } from './tools.js';
 
 async function libraryIdentity(config: Config) {
-  const queries = await connectQueryTools(config);
+  const queries = await connectQueryTools(config, { toolNames: ['list_libraries'], loadGuide: false });
   try {
     const result = await queries.call('list_libraries', {});
     if (!result.ok) throw new QueryError(result.error.code, result.error.message);

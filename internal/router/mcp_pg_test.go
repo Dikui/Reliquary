@@ -468,6 +468,7 @@ func TestMCPToolAnnotations(t *testing.T) {
 		readOnly, destructive, idempotent bool
 	}{
 		"list_libraries":               {readOnly: true},
+		"get_library":                  {readOnly: true},
 		"search":                       {readOnly: true},
 		"shelf_find":                   {readOnly: true},
 		"shelf_get":                    {readOnly: true},
@@ -550,7 +551,7 @@ func TestMCPInitializeListAndCallAllTools(t *testing.T) {
 		require.NoError(t, err)
 		require.NotRegexp(t, mcpDeprecatedTerms, string(definition), tool.Name)
 	}
-	require.ElementsMatch(t, []string{"list_libraries", "search", "shelf_find", "shelf_get", "shelf_query", "shelf_guide", "shelf_submit", "get_entry", "graph_search", "list_topics", "create_topic", "update_topic", "list_entities", "get_entity", "list_follows", "follow_feed", "follow", "unfollow", "ingest", "update_entry_content", "delete_document", "list_pending", "approve_pending", "discard_pending", "set_star", "check_urls", "list_ingest_failures", "get_ingest_failure", "read_ingest_failure_material", "list_content_checks", "get_content_check", "reliquary_guide"}, names)
+	require.ElementsMatch(t, []string{"list_libraries", "get_library", "search", "shelf_find", "shelf_get", "shelf_query", "shelf_guide", "shelf_submit", "get_entry", "graph_search", "list_topics", "create_topic", "update_topic", "list_entities", "get_entity", "list_follows", "follow_feed", "follow", "unfollow", "ingest", "update_entry_content", "delete_document", "list_pending", "approve_pending", "discard_pending", "set_star", "check_urls", "list_ingest_failures", "get_ingest_failure", "read_ingest_failure_material", "list_content_checks", "get_content_check", "reliquary_guide"}, names)
 	_, err = client.CallTool(context.Background(), &mcp.CallToolParams{Name: "write_report", Arguments: map[string]any{"title": "Removed report entry point", "markdown": "# Report"}})
 	require.Error(t, err)
 	var search types.EntrySearchResponse

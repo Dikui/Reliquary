@@ -7,7 +7,7 @@ description: 将外部资料转成 Markdown 收录，核对库、链接重复与
 
 ## 步骤
 
-1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，按来源与可信度选目标库，使用其 ID 或英文目录；不要假设存在默认库。说明资料保存后不能换库。
+1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，按来源与可信度选目标库，使用其 ID 或英文目录；不要假设存在默认库。说明资料保存后不能换库。需要核对该收与不该收的内容或去重规则时，对所选库调用 `get_library`。
 2. 有真实原文链接时调用 `check_urls`，传单库 `library` 和 `urls` 数组，每次 1 到 100 条。逐条读取 `status`、`entry_id`：`not_found` 可准备新收录；`in_library` 先用 `get_entry` 传 `id` 查看已有资料；`pending_review` 或 `discarded` 先报告现状，不自动批准、丢弃或换链接重收。没有链接就跳过查链接，不伪造链接或宣称已查重；`check_urls` 不检查 `source_ref` 或 `identifier`。
 3. 准备可读 Markdown `content`。文件由调用方先转换，表格转成 Markdown 表格；保留原文明确署名的个人作者、观点与必要上下文。逐字原文设 `acquisition=verbatim`，不得删改主体；提取内容可设 `extracted`；模型整理必须设 `model_written`，不能伪装成原文。
 4. `author` 填个人作者，`publisher` 填发布机构、媒体或平台账号，不能相互替代。原文发布时间有依据才填 `published_at`（YYYY-MM-DD 或 RFC3339），未知留空，不用收录时间补齐；`url` 填实际来源链接，不用相关链接冒充原帖。可按实际依据提供稳定 `source_ref` 或 `identifier`。来源信息可省略，不为满足字段而编造。

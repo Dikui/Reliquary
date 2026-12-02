@@ -135,6 +135,7 @@ test('本地查询会话串行运行、恢复固定配置并从指定答案派�
         const properties: Record<string, object> = {};
         if (['search', 'graph_search'].includes(name)) properties.libraries = { type: 'array', items: { type: 'string' } };
         if (name === 'search') properties.query = { type: 'string' };
+        if (name === 'get_library') properties.library = { type: 'string' };
         if (['get_entry', 'get_entity'].includes(name)) properties.id = { type: 'string' };
         if (['list_entities', 'list_topics', 'shelf_find', 'shelf_get', 'shelf_query', 'shelf_guide'].includes(name)) properties.library_id = { type: 'string' };
         if (name === 'shelf_find') properties.q = { type: 'string' };
@@ -148,7 +149,8 @@ test('本地查询会话串行运行、恢复固定配置并从指定答案派�
           result = { content: [{ type: 'text', text: args.workflow ? '按证据比较，遇到歧义先澄清。主题先用 `list_topics`。' : '- compare: 对比\n- entity-profile: 实体\n- shelf-expert: 货架\n- topic-brief: 主题简报' }] };
         } else {
           let data: unknown = {};
-          if (name === 'list_libraries') data = { libraries: [{ id: 'library', name: '演示', entity_schema: { fields: [] }, shelf_config: {} }] };
+          if (name === 'list_libraries') data = { libraries: [{ id: 'library', name: '演示', content_types: [] }] };
+          if (name === 'get_library') data = { id: 'library', name: '演示', entity_schema: { fields: [] }, shelf_config: {} };
           if (name === 'search') data = { results: [{ entry_id: 'entry', library_id: 'library', title: '规格', snippets: [{ content: '50 kWh', locations: [{ heading_path: ['参数'], paragraph: 1, start: 0, end: 6 }] }] }] };
           if (name === 'get_entry') data = { library_id: 'library', header: { id: 'entry', title: '规格' }, body: '50 kWh', offset: 0, total_length: 6 };
           if (name === 'shelf_query') data = { items: [], total: 0, truncated: false, as_of: '2026-11-15T00:00:00Z' };

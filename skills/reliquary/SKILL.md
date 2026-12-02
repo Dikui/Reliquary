@@ -86,6 +86,7 @@ Reliquary 的全部功能只用本机资料，后端不联网检索。客户端�
 | 目标 | 工具 | 要注意的点 |
 |---|---|---|
 | 找资料 | `list_libraries` → `search` | 必须指定 `libraries`，按来源与可信度选库；资料正文问题每次重新检索，货架事实不必先检索 |
+| 查库配置 | `list_libraries` → `get_library` | 选库后按需用 ID 或英文目录读取收录、类型、实体、货架与关注动态配置 |
 | 问实体关系 | `graph_search` | 必须指定库；返回 `needs_selection` 时核对候选，用实体 ID 重试；截断或未同步时结论不完整 |
 | 查询产品货架 | `shelf_find` → `shelf_get` 或 `shelf_query` | 先读 shelf-expert 指南，同名且影响答案时先澄清；批量查询用默认 summary，只问数量取 total；注明条件、来源与时点，总数与截断 |
 | 维护产品货架 | `shelf_guide` → `shelf_submit` | 补充前先读本库规范；本地 Pi 用上传工具处理工作簿和原件，先保存差异与冲突，经用户同意后确认同一变更集；含义不确定项先选择 |

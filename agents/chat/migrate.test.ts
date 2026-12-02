@@ -9,7 +9,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from './config.js';
 import { migrateState } from './migrate.js';
 import { Store } from './store.js';
-import { TOOL_NAMES } from './tools.js';
 
 // Stage 4 medium spec. Synthetic MCP metadata replaces both endpoint identities.
 test('离线迁移保留消息与分支并要求待确认提议重新核验', async () => {
@@ -37,16 +36,11 @@ test('离线迁移保留消息与分支并要求待确认提议重新核验', as
     let result: unknown = {};
     if (data.method === 'initialize') result = { protocolVersion: '2025-03-26', capabilities: { tools: {} },
       serverInfo: { name: 'test', version: '1' }, instructions: '测试规则' };
-    if (data.method === 'tools/list') result = { tools: TOOL_NAMES.map(name => {
-      const required: Record<string, string[]> = { search: ['query', 'libraries'], get_entry: ['id'], get_entity: ['id'],
-        list_entities: ['library_id'], graph_search: ['libraries'], shelf_find: ['library_id', 'q'],
-        shelf_get: ['library_id', 'node_id'], shelf_query: ['library_id'], shelf_guide: ['library_id'] };
-      return { name, inputSchema: { type: 'object', properties: Object.fromEntries((required[name] ?? []).map(key => [key,
-        key === 'libraries' ? { type: 'array', items: { type: 'string' } } : { type: 'string' }])) } };
-    }) };
-    if (data.method === 'tools/call') result = data.params.name === 'reliquary_guide'
-      ? { content: [{ type: 'text', text: '- compare: test\n- entity-profile: test\n- shelf-expert: test' }] }
-      : { structuredContent: { libraries: [{ id: 'library', directory: 'synthetic', entity_schema: { fields: [] } }] }, content: [] };
+    if (data.method === 'tools/list') result = { tools: [{ name: 'list_libraries', inputSchema: { type: 'object', properties: {} } }] };
+    if (data.method === 'tools/call') {
+      assert.equal(data.params.name, 'list_libraries');
+      result = { structuredContent: { libraries: [{ id: 'library', directory: 'synthetic' }] }, content: [] };
+    }
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: data.id, result }));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');

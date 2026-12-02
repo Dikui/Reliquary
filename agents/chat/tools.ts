@@ -6,7 +6,7 @@ import type { Config } from './config.js';
 import { createRedactor, OutputProjector, QueryError, record, type Json } from './output.js';
 
 export const TOOL_NAMES = [
-  'list_libraries', 'reliquary_guide', 'search', 'get_entry', 'list_entities', 'get_entity',
+  'list_libraries', 'get_library', 'reliquary_guide', 'search', 'get_entry', 'list_entities', 'get_entity',
   'graph_search', 'shelf_find', 'shelf_get', 'shelf_query', 'shelf_guide',
 ] as const;
 
@@ -18,7 +18,7 @@ export type QueryToolsOptions = {
 const DEFAULT_QUERY_TOOLS_OPTIONS: QueryToolsOptions = { toolNames: TOOL_NAMES, loadGuide: true };
 
 const REQUIRED_PARAMETERS: Record<string, string[]> = {
-  search: ['query', 'libraries'], get_entry: ['id'], list_entities: ['library_id'], get_entity: ['id'],
+  get_library: ['library'], search: ['query', 'libraries'], get_entry: ['id'], list_entities: ['library_id'], get_entity: ['id'],
   graph_search: ['libraries'], shelf_find: ['library_id', 'q'], shelf_get: ['library_id', 'node_id'],
   shelf_query: ['library_id'], shelf_guide: ['library_id'],
 };
@@ -116,6 +116,12 @@ export class QueryTools {
       const libraries = await this.call('list_libraries', {});
       if (!libraries.ok) throw new QueryError(libraries.error.code, libraries.error.message);
     }
+    if (this.schemas.has('get_library')) {
+      await Promise.all(this.config.libraries.map(async library => {
+        const detail = await this.call('get_library', { library });
+        if (!detail.ok) throw new QueryError(detail.error.code, detail.error.message);
+      }));
+    }
   }
 
   private async loadWorkflowGuide(): Promise<Set<string>> {
@@ -154,8 +160,11 @@ export class QueryTools {
       const args = structuredClone(record(params));
       if (name === 'follow_feed' && !args.libraries) args.libraries = this.config.libraries;
       if (Array.isArray(args.libraries)) args.libraries = args.libraries.map(id => this.libraries.get(String(id)) ?? id);
-      if (args.library) args.library = this.libraries.get(String(args.library)) ?? args.library;
-      const targets = args.libraries ?? (args.library_id ? [args.library_id] : args.library ? [args.library] : []);
+      if (typeof args.library === 'string') {
+        const selector = args.library.trim();
+        args.library = this.libraries.get(selector) ?? selector;
+      }
+      const targets = args.libraries ?? (args.library_id ? [args.library_id] : 'library' in args ? [args.library] : []);
       if (!Array.isArray(targets) || targets.some(id => !this.config.libraries.includes(String(id))) ||
           ('libraries' in args && targets.length === 0)) {
         throw new QueryError('library_scope', '只能查询管理员配置的目标库');
@@ -175,9 +184,10 @@ export class QueryTools {
           if (!this.config.libraries.includes(String(library.id))) continue;
           this.libraries.set(String(library.directory ?? library.id), String(library.id));
           this.libraries.set(String(library.id), String(library.id));
-          const parsers = record(library.shelf_config ?? {}).parsers;
-          if (Array.isArray(parsers)) this.protectSecrets(...parsers.map(parser => String(record(parser).authorization ?? '')));
         }
+      }
+      if (name === 'get_library' && record(raw).id !== args.library) {
+        throw new QueryError('library_scope', '响应库与请求的目标库不一致');
       }
       if (name === 'list_follows') {
         const allowed = new Set<string>();
