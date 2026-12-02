@@ -176,10 +176,28 @@ test('连续对话保留页面上的历史，后续请求携带最近十轮纯�
 })
 
 test('首次检查只有已就绪的助手才显示入口', async () => {
-  const unavailable = useShowcaseChat(async () => Response.json({ ready: false }, { status: 503 }))
+  const unavailable = useShowcaseChat(async () => Response.json({ ready: false }, { status: 404 }))
   const available = useShowcaseChat(async () => Response.json({ ready: true }))
   await unavailable.checkStatus()
   await available.checkStatus()
   assert.equal(unavailable.ready.value, false)
   assert.equal(available.ready.value, true)
+})
+
+// 回归首屏状态检查超时。用假的 fetch 响应替代助手 HTTP 接口。
+test('助手状态检查超时后重试，就绪后自动显示入口', { timeout: 2_000 }, async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const responses = [
+    Response.json({ ready: false }, { status: 503 }),
+    Response.json({ ready: true }),
+  ]
+  const chat = useShowcaseChat(async () => responses.shift()!)
+
+  const checking = chat.checkStatus()
+  await Promise.resolve()
+  assert.equal(chat.ready.value, false)
+
+  context.mock.timers.tick(3_000)
+  await checking
+  assert.equal(chat.ready.value, true)
 })

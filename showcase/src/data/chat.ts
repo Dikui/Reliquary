@@ -2,6 +2,8 @@ import { computed, ref } from 'vue'
 import { snapshotDate, type ShelfModel } from './shelf'
 
 const endpoint = '/api/v1/showcase/chat'
+const statusRetryDelays = [0, 3_000, 6_000]
+const statusTimeoutMs = 8_000
 const unavailable = '展示助手暂时不可用，请稍后重试。'
 const timedOut = '回答超时，请缩小问题范围后再试。'
 
@@ -78,11 +80,21 @@ export function useShowcaseChat(request: typeof fetch = fetch, timeoutMs = 70_00
   const lifetime = new AbortController()
 
   async function checkStatus() {
-    try {
-      const response = await request(endpoint + '/status', { signal: lifetime.signal, cache: 'no-store' })
-      if (response.ok) ready.value = (await response.json())?.ready === true
-    } catch {
-      // The shelf stays available when the assistant is offline at startup.
+    for (const delay of statusRetryDelays) {
+      if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay))
+      if (lifetime.signal.aborted) return
+      try {
+        const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(statusTimeoutMs)])
+        const response = await request(endpoint + '/status', { signal, cache: 'no-store' })
+        if (response.ok) {
+          const status = await response.json()
+          if (!lifetime.signal.aborted) ready.value = status?.ready === true
+          return
+        }
+        if (![502, 503, 504].includes(response.status)) return
+      } catch {
+        // Network errors and timeouts can recover on a later check.
+      }
     }
   }
 
