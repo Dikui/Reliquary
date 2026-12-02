@@ -7,7 +7,7 @@ description: 将带原文引用的分析结论作为 AI产出写回 Reliquary，
 
 ## 步骤
 
-1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，按用途选择保存 AI产出的目标库，不假设存在固定名称或目录的库；确认报告主题、读者与范围。
+1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，按用途选择保存 AI产出的目标库，不假设存在固定名称或目录的库；确认报告主题、读者与范围。需要核对收录范围或去重规则时，对所选库调用 `get_library`。
 2. 对本次问题重新用 `search` 指定 `libraries` 检索，或按问题用 `graph_search` 定位关系；再以 `get_entry` 的 `id`、Unicode `offset`、`length` 读取原文。按 `next_offset` 继续读取，遇到 `has_update=true` 改读 `latest_entry_id` 并重新定位。若已按本次任务的简报或对比流程核对证据，可用本次证据撰写。
 3. 形成完整 Markdown 草稿，正文自带资料 ID、标题路径和段落引用。引用处保留来源未核实标记，区分原文支持的事实、推论和证据缺口；AI产出不能成为事实依据。图谱截断、未同步及检索或排序降级要写进限制。
 4. 为该报告确定稳定的 `source_ref`，例如 `agent-report:topic-brief:2026-11-01`，后续重试和更新沿用同一个值。同库同来源内容完全相同返回原 ID，有变化覆盖原记录；不保留旧正文版本。已知目标资料 ID 时先用 `get_entry` 核对旧文与影响。无链接时不能用 `check_urls` 验证来源标识是否已存在，不声称已完成该查重。

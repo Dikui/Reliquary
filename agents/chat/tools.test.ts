@@ -13,12 +13,15 @@ const extraTools = ['list_topics', 'list_follows', 'follow_feed', 'check_urls', 
 
 const config = loadConfig({ RELIQUARY_API_URL: 'http://localhost:8080', RELIQUARY_API_KEY: 'synthetic-library-secret',
   RELIQUARY_LIBRARY_IDS: 'library', AGENT_DATA_DIR: '/tmp/reliquary-unit', MODEL_API: 'openai-codex-responses' });
-const library = { id: 'library', name: '演示库', shelf_enabled: true,
+const librarySummary = { id: 'library', name: '演示库', directory: 'demo', description: '', entry_count: 7, shelf_enabled: true,
+  content_types: ['规格书'] };
+const library = { ...librarySummary, content_types: [{ name: '规格书', enabled: true }],
   entity_schema: { kinds: [], fields: [{ key: 'energy', type: 'number', name: '能量', kinds: ['model'], product_line_ids: ['line'] }] },
-  shelf_config: { regions: [{ key: 'eu', name: '欧洲' }], parsers: [{ authorization: 'synthetic-parser-secret' }] } };
+  shelf_config: { regions: [{ key: 'eu', name: '欧洲' }] } };
 const entity = { id: 'model', library_id: 'library', canonical_name: '演示型号', kind: 'model',
   attributes: { energy: [{ value: { min: 40, max: 50 }, conditions: [{ module_type: 'battery', part_ids: ['part'] }] }], authorization: 'hidden', unknown: { password: 'hidden' } } };
 const schemas: Record<string, object> = {
+  get_library: { library: { type: 'string' } },
   search: { query: { type: 'string' }, libraries: { type: 'array', items: { type: 'string' } } },
   get_entry: { id: { type: 'string' } }, get_entity: { id: { type: 'string' } },
   list_entities: { library_id: { type: 'string' } }, graph_search: { libraries: { type: 'array', items: { type: 'string' } } },
@@ -46,9 +49,13 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
       if (params.name === 'reliquary_guide') result = { content: [{ type: 'text', text: params.arguments.workflow
         ? workflows[String(params.arguments.workflow)] : Object.keys(workflows).map(name => `- ${name}: 流程`).join('\n') }] };
       else {
-        let data: unknown = { libraries: [library, { id: 'foreign', entity_schema: {} }] };
+        let data: unknown = { libraries: [librarySummary, { id: 'foreign', directory: 'foreign-directory' }] };
+        if (params.name === 'get_library') {
+          assert.equal(params.arguments.library, 'library');
+          data = library;
+        }
         if (params.name === 'get_entry') data = { library_id: params.arguments.id === 'foreign' ? 'foreign' : 'library',
-          header: { id: 'entry', title: '正文' }, body: '事实 synthetic-parser-secret', offset: 0, next_offset: 10 };
+          header: { id: 'entry', title: '正文' }, body: '事实 synthetic-library-secret', offset: 0, next_offset: 10 };
         if (params.name === 'list_topics') data = { topics: [{ id: 'topic', library_id: 'library', name: '主题' }] };
         if (params.name === 'list_follows') data = { follows: [{ target_type: 'topic', target_id: 'topic', name: '主题' }, { target_type: 'topic', target_id: 'foreign', name: '越界主题' }] };
         if (params.name === 'follow_feed') data = { results: [{ library_id: 'library', title: '动态' }], next_cursor: 'next' };
@@ -83,6 +90,7 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
     assert.equal((await tools.call('shelf_submit', {})).ok, false);
     assert.equal((await tools.call('search', { query: 'x', libraries: ['foreign'] })).ok, false);
     assert.equal((await tools.call('shelf_query', { library_id: 'library', confirmed: true })).ok, false);
+    assert.equal((await tools.call('get_library', { library: 'foreign-directory' })).ok, false);
     assert.equal(calls.length, before);
     assert.equal((await tools.call('get_entry', { id: 'foreign' })).ok, false);
     const results = await Promise.all([
@@ -93,15 +101,18 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
     const serialized = JSON.stringify(results);
     assert.doesNotMatch(serialized, /synthetic-.*-secret|raw-error|hidden/);
     assert.match(serialized, /write-report|shelf-import|topic-brief|review-check/);
-    assert.match(serialized, /snapshot|A2|next_offset|欧洲|"min":40|component/);
+    assert.match(serialized, /snapshot|A2|next_offset|component/);
+    assert.deepEqual(results[0], { ok: true, data: { libraries: [librarySummary] }, warnings: [] });
+    assert.deepEqual((results[2] as any).data.entity.attributes.energy, entity.attributes.energy);
     assert.equal(results[3].ok, false);
+    assert.deepEqual(await tools.call('get_library', { library: ' demo ' }), { ok: true, data: library, warnings: [] });
     assert.doesNotMatch(JSON.stringify(await tools.call('list_follows', {})), /越界主题/);
     assert.match(JSON.stringify(await tools.call('list_topics', { library_id: 'library' })), /主题/);
     assert.match(JSON.stringify(await tools.call('follow_feed', {})), /next_cursor/);
     assert.doesNotMatch(JSON.stringify(await tools.call('get_content_check', {})), /越界|foreign/);
     const definition = tools.definitions.find(tool => tool.name === 'get_entry')!;
     const result = await definition.execute('id', { id: 'entry' }, undefined, undefined, {} as never);
-    assert.doesNotMatch(JSON.stringify(result), /synthetic-parser-secret/);
+    assert.doesNotMatch(JSON.stringify(result), /synthetic-library-secret/);
     const controller = new AbortController(); controller.abort();
     assert.equal((await tools.call('list_libraries', {}, controller.signal)).ok, false);
   } finally { await tools.close(); }
@@ -151,7 +162,7 @@ test('缺少调用方指定的查询工具时返回 missing_tool', async () => {
 
 test('投影保留查询证据和完整货架契约并过滤凭据', () => {
   const projector = new OutputProjector(['library'], createRedactor(['secret-value']));
-  projector.project('list_libraries', { libraries: [library] });
+  projector.project('get_library', library);
   const cases: Record<string, unknown> = {
     search: { results: [{ library_id: 'library', entry_id: 'entry', snippets: [{ content: '证据', locations: [{ heading_path: ['规格'], paragraph: 2, start: 0, end: 2 }] }], similar_reports: [{ library_id: 'foreign', title: 'outside' }] }], vector_unavailable: true },
     list_entities: { entities: [entity] }, get_entity: { entity, library_groups: [{ library_id: 'foreign', entries: [entity] }] },

@@ -224,6 +224,8 @@ func contractFields(value any) any {
 				continue
 			}
 			switch key {
+			case "shelf_config":
+				omitShelfParserCredentials(child)
 			case "metadata", "custom_metadata", "before_value", "after_value", "payload", "headers", "import_headers", "last_headers":
 				continue
 			}
@@ -237,18 +239,13 @@ func registerTools(server *mcp.Server, services Services) {
 	registerGuide(server)
 	registerIngestDiagnostics(server, services.Diagnostics)
 	registerGraphSearch(server, services.Graph)
-	registerShelfTools(server, services.Entities)
-	if services.Libraries != nil {
-		addTool(server, "list_libraries", mcp.ToolAnnotations{ReadOnlyHint: true}, "列出全部库的 ID、英文目录、名称、说明、该收与不该收的内容、去重规则、可选字段、内容类型清单、关系类型清单和关注动态配置。旧审核标准与来源规则仅保留读取，不决定新资料准入。"+externalContentNotice, map[string]any{"type": "object", "properties": map[string]any{}}, func(ctx context.Context, _ struct{}) (any, error) {
-			libraries, err := services.Libraries.ListLibraries(ctx)
-			return map[string]any{"libraries": libraries}, err
-		})
-	}
+	registerShelfTools(server, services.Entities, services.Libraries)
+	registerLibraryTools(server, services.Libraries)
 	addTool(server, "search", mcp.ToolAnnotations{ReadOnlyHint: true}, "按查询文本进行混合检索，返回资料结果、命中段落与相似报道。source_unverified=true 表示该资料保留来源未核实标记，引用时须注明；缺少链接本身不阻止新资料保存。cannot_be_fact=true 表示 AI产出，不能作为事实依据。筛选之间取交集，同类筛选数组内取并集。"+externalContentNotice,
 		object(map[string]any{
 			"query":         text("查询文本，必填"),
 			"libraries":     stringArray("必填，库 ID 或目录名，可选多个"),
-			"content_types": stringArray("内容类型名称，取所选库内容类型清单中的值；先调用 list_libraries 查看"),
+			"content_types": stringArray("内容类型名称，取 list_libraries 中所选库的 content_types；完整类型定义用 get_library 查看"),
 			"entity_ids":    stringArray("实体 ID 列表"), "topic_ids": stringArray("主题 ID 列表"),
 			"include_descendants": boolean("实体筛选包含所选托管库中层级关系的后代，默认 false"),
 			"shelf_node_ids":      stringArray("所选货架库的节点 ID，范围含节点、下级与组成部件的已归属资料文件，最多 100 个"),
@@ -490,8 +487,8 @@ func ingestSchema() map[string]any {
 		"library":             text("必填，库 ID 或英文目录名；先调用 list_libraries"),
 		"recovery_failure_id": text("可选，关联修复的接收故障编号；不参与正文或去重"),
 		"source_ref":          text("可选来源标识，最多 2048 Unicode 码点；同来源有变化时覆盖旧文"),
-		"identifier":          text("可选 scheme:value 标识，最多 2048 Unicode 码点"),
-		"graph":               map[string]any{"type": []string{"boolean", "null"}, "description": "覆盖图谱默认开关，null 使用默认值"},
+		"identifier":          text("可选 scheme:value 标识，最多 2048 Unicode 码点；scheme 与 DOI 值转为小写"),
+		"graph":               map[string]any{"type": []string{"boolean", "null"}, "description": "可选；省略或 null 时默认抽取有依据的关系，false 关闭关系抽取"},
 		"url":                 text("可选原文链接；同库同链接有变化时覆盖旧文"),
 		"content":             text("Markdown 正文全文，必填；调用方须先将原始资料转换成 Markdown"),
 		"acquisition":         enum("可选获取方式，省略表示未知", "verbatim", "extracted", "model_written"),

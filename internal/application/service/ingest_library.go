@@ -10,16 +10,23 @@ import (
 
 	werrors "reliquary/internal/errors"
 	"reliquary/internal/types"
+	"reliquary/internal/types/interfaces"
 	"reliquary/internal/utils"
 )
 
 func (s *entryService) resolveIngestLibrary(ctx context.Context, selector string) (*types.Library, error) {
-	libraries, err := s.libraryService.ListLibraries(ctx)
+	return ResolveLibrarySelector(ctx, s.libraryService, selector)
+}
+
+// ResolveLibrarySelector resolves an ID or directory within the current space.
+func ResolveLibrarySelector(ctx context.Context, catalog interfaces.LibraryService, selector string) (*types.Library, error) {
+	libraries, err := catalog.ListLibraries(ctx)
 	if err != nil {
 		return nil, err
 	}
+	selector = strings.TrimSpace(selector)
 	for _, library := range libraries {
-		if library.ID == strings.TrimSpace(selector) || library.Directory == strings.TrimSpace(selector) {
+		if library.ID == selector || library.Directory == selector {
 			return library, nil
 		}
 	}

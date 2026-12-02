@@ -7,7 +7,7 @@ description: 对两个或多个对象、方案或说法分库检索并列比较�
 
 ## 步骤
 
-1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，明确比较对象、维度、时间范围及各库的来源与可信度。需要消除实体歧义时，先用 `list_entities` 传 `library_id`、`entity` 找候选，再用 `get_entity` 传 `id` 核对身份。
+1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，明确比较对象、维度、时间范围及各库的来源与可信度。比较涉及库的内容类型或关系配置时，对所选库按需调用 `get_library`。需要消除实体歧义时，先用 `list_entities` 传 `library_id`、`entity` 找候选，再用 `get_entity` 传 `id` 核对身份。
 2. 对每个对象在每个选定库分别调用 `search`，传 `query` 和单库 `libraries`，按需传 `entity_ids`、`topic_ids`、`published_from`、`published_to`。双方使用相同维度与时间条件，记录查询差异和缺少发布时间所排除的资料，不用一方命中替代另一方检索。
 3. 对比较所依赖的双方证据分别调用 `get_entry`，传 `id`、Unicode `offset` 和 `length`，按检索位置读原文及上下文；单次长度最大 100000，需要时按 `next_offset` 继续。遇到 `has_update=true`，改读 `latest_entry_id` 并重新定位引用。
 4. 按维度并列双方证据，保留时间、范围、条件与发言归属；口径不一致时说明不可直接比较。`source_unverified=true` 在对应引用处标注。`cannot_be_fact=true` 的资料只用于单独的 AI产出一节，不能填入事实依据。

@@ -118,12 +118,18 @@ const shapes: Record<string, Shape> = {
     shelf_document: fields('file_id version_id version_label ordinal is_current'),
     similar_reports: ['entry'], other_version_matches: ['entry'],
   },
+  library_summary: {
+    ...fields('id name directory description entry_count shelf_enabled'),
+    content_types: ['scalar'],
+  },
   library: {
-    ...fields('id name directory description entity_mode shelf_enabled updated_at'),
-    content_types: [fields('name description enabled')],
-    relation_types: [{ ...fields('name description hierarchical enabled'), subject_kinds: ['scalar'], object_kinds: ['scalar'] }],
+    ...fields('id name directory description entry_count shelf_enabled collect_content exclude_content deduplication_rule source_evidence_rule review_criteria entity_mode feed_enabled'),
+    content_types: [fields('name position enabled extract_graph')],
+    relation_types: [{ ...fields('name position hierarchical enabled'), subject_kinds: ['scalar'], object_kinds: ['scalar'], fields: ['field'] }],
+    document_relation_types: ['scalar'], product_library_ids: ['scalar'],
     entity_schema: { kinds: ['kind'], fields: ['field'] },
-    shelf_config: { regions: ['option'], markets: ['option'], stages: ['option'], module_types: ['option'], standards: ['option'] },
+    shelf_config: { regions: ['option'], markets: ['option'], stages: ['option'], module_types: ['option'], standards: ['option'],
+      checklist_markets_by_region: 'scalarMap' },
   },
   gap: {
     ...fields('model_id model_name current_stage current_stage_unset status status_label has_file document_name ambiguous owner_id origin origin_label partial_options'),
@@ -148,7 +154,8 @@ const shapes: Record<string, Shape> = {
 };
 
 const outputs: Record<string, Shape> = {
-  list_libraries: { libraries: ['library'] },
+  list_libraries: { libraries: ['library_summary'] },
+  get_library: 'library',
   search: { ...fields('vector_unavailable rerank_status excluded_missing_published_at'), results: ['entry'] },
   get_entry: {
     ...fields('library_id library_name source_ref identifier has_update latest_entry_id body original_url parse_status cannot_be_fact source_unverified acquisition offset length total_length next_offset'),
@@ -186,27 +193,27 @@ export class OutputProjector {
   private libraryFields = new Map<string, RecordValue[]>();
   constructor(private libraries: string[], readonly redact: (text: string) => string) {}
 
-  assertLibraries(): void {
-    if (this.libraries.some(id => !this.libraryFields.has(id))) {
-      throw new QueryError('library_unavailable', '配置的目标库不存在或无法读取');
-    }
-  }
-
   project(tool: string, value: unknown): { data: Json; warnings: string[] } {
     const warnings = new Set<string>();
     if (tool === 'list_libraries') {
       const rows = record(value).libraries;
       if (!Array.isArray(rows)) throw new QueryError('invalid_response', '库列表格式无效');
-      this.libraryFields.clear();
-      for (const row of rows) {
-        const library = record(row);
-        if (this.libraries.includes(String(library.id))) {
-          const schema = record(library.entity_schema ?? {});
-          this.libraryFields.set(String(library.id), Array.isArray(schema.fields) ? schema.fields.map(record) : []);
-        }
+      const libraries = rows.map(record).filter(row => typeof row.id === 'string' && this.libraries.includes(row.id));
+      if (this.libraries.some(id => !libraries.some(library => library.id === id))) {
+        throw new QueryError('library_unavailable', '配置的目标库不存在或无法读取');
       }
-      this.assertLibraries();
-      value = { libraries: rows.filter(row => this.libraries.includes(String(record(row).id))) };
+      value = { libraries };
+    }
+    if (tool === 'get_library') {
+      const library = record(value);
+      if (typeof library.id !== 'string' || !this.libraries.includes(library.id)) {
+        throw new QueryError('library_scope', '该记录不属于管理员配置的目标库');
+      }
+      const schema = record(library.entity_schema ?? {});
+      this.libraryFields.set(library.id, Array.isArray(schema.fields) ? schema.fields.map(record) : []);
+      if (Array.isArray(library.product_library_ids)) {
+        value = { ...library, product_library_ids: library.product_library_ids.filter(id => this.libraries.includes(id)) };
+      }
     }
     const shape = outputs[tool];
     const data = !shape || ['shelf_guide', 'shelf_changeset'].includes(tool)

@@ -28,7 +28,7 @@
 | save_relation | relation.subject_id、object_id、relation_type；修改另需 relation_id、relation.version；组成须 attributes.module_type |
 | end_relation | relation_id、revision；可给 valid_to |
 | set_entity_link | entry_id、entity_id、revision、excluded；可给 relation_type |
-| configure_shelf | library、library_updated_at；使用本库当前配置和更新时间 |
+| configure_shelf | library、library_updated_at；从 `shelf_guide` 读取库更新时间，先用 `get_library` 读取货架配置，提交完整的 shelf_config 业务字段，原样带上无需改动的部分。省略 parsers、default_parser、parser_rules 和 max_file_bytes，服务端保留现有解析器设置和文件大小上限 |
 | set_sale_statuses | entity_id、revision、sale_statuses；每项 region、status；整体替换，空数组明确清空 |
 | set_parameter_values | entity_id、revision、parameter_values；字段键到值数组，每项 value，可附 conditions；数值支持单值或 {min,max} 闭区间 |
 | create_certification | certification.name、owner_id、standard、certification_object；region 为配置区域键或空；可给 cell_part_id 及其他记录字段 |

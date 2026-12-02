@@ -7,7 +7,7 @@ description: 核对实体身份、档案和关系原文证据，整理带位置�
 
 ## 步骤
 
-1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries` 选库，明确实体名称、身份范围与所需关系。同一实体在不同库的档案独立处理。
+1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries` 选库，明确实体名称、身份范围与所需关系。同一实体在不同库的档案独立处理。需要核对类别、字段或关系类型时，对所选库调用 `get_library`。
 2. 调用 `list_entities`，传 `library_id`、可选名称或别名查询 `entity`，按 `limit` 和 `offset` 分页；然后以选定 ID 调用 `get_entity`，传 `id`，核对规范名、别名、介绍及相关资料。该工具只接受 ID，已合并 ID 会解析到保留档案。多个候选无法确定时展示候选，请用户选择。
 3. 调用 `graph_search`，传 `libraries` 和 `entity: {"id":"选定实体 ID"}`。按名称查图谱时改用 `entity: {"name":"名称"}`；名称和 ID 二选一。若返回 `status=needs_selection`，从 `candidates` 展示候选并确认身份，再用明确 ID 重试，不能自行合并同名实体。
 4. 默认查询邻居，按需设 `mode=neighbors` 和 `hops`（1 到 3，默认 1）；查两实体路径时设 `mode=path` 并传 `target`，其名称歧义也要先解决。结果受所选库范围、跳数与 `limit` 约束。

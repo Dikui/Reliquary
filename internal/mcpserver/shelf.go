@@ -15,6 +15,7 @@ import (
 	apperrors "reliquary/internal/errors"
 	"reliquary/internal/maintenanceops"
 	"reliquary/internal/types"
+	"reliquary/internal/types/interfaces"
 	"reliquary/skills"
 )
 
@@ -154,7 +155,7 @@ func registerShelfQueryTool(server *mcp.Server, query func(context.Context, stri
 		object(map[string]any{
 			"library_id": text("已开启货架的库 ID，必填"), "ancestor_id": text("产品线、平台或产品名称 ID，限定其下属型号"),
 			"sale_statuses": map[string]any{"type": "array", "description": "区域状态筛选，各项取交集；每项至少给 region、status、planned_eom、no_record 之一", "items": object(map[string]any{
-				"region":      text("区域键，取 list_libraries 中货架配置 regions[].key（如 jp），不是显示名；省略表示任一区域"),
+				"region":      text("区域键，取 get_library 返回的货架配置 regions[].key（如 jp），不是显示名；省略表示任一区域"),
 				"status":      text("状态：GA、DEV、Planning、EOM、待定；省略或空表示任一状态"),
 				"planned_eom": boolean("true 只查标记计划退市的状态，false 排除计划退市"),
 				"no_record":   boolean("true 查该区域没有状态记录的型号，省略 region 时查所有区域都没有记录的型号；不能与 status、planned_eom 同用，无记录不等于待定"),
@@ -183,7 +184,7 @@ func registerShelfQueryTool(server *mcp.Server, query func(context.Context, stri
 		})
 }
 
-func registerShelfTools(server *mcp.Server, entities *service.EntityService) {
+func registerShelfTools(server *mcp.Server, entities *service.EntityService, libraries interfaces.LibraryService) {
 	if entities == nil {
 		return
 	}
@@ -232,15 +233,16 @@ func registerShelfTools(server *mcp.Server, entities *service.EntityService) {
 		"operations": boundedArray("有类型操作列表，按顺序执行；用 $操作id 引用本批前项，名称原样保存", shelfOperationSchema(), 1, 500),
 		"confirmed":  boolean("仅在用户明确同意所展示的差异后传 true；省略或 false 只保存提议"),
 		"decisions":  map[string]any{"type": "array", "items": shelfDecisionSchema()},
-	}, "library_id")}, func(ctx context.Context, request *mcp.CallToolRequest, in shelfSubmitInput) (*mcp.CallToolResult, any, error) {
+	}, "library_id")}, func(ctx context.Context, request *mcp.CallToolRequest, _ shelfSubmitInput) (*mcp.CallToolResult, any, error) {
 		// Configurable payloads keep open schemas, but their typed envelopes must
 		// reject unknown fields just like the HTTP changeset endpoint.
+		var in shelfSubmitInput
 		decoder := json.NewDecoder(bytes.NewReader(request.Params.Arguments))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&in); err != nil {
 			return nil, nil, apperrors.NewBadRequestError(err.Error())
 		}
-		output, err := submitShelf(ctx, entities, in)
+		output, err := submitShelf(ctx, entities, libraries, in, request.Params.Arguments)
 		if err != nil {
 			if maintenanceops.IsPausedError(err) {
 				return nil, nil, err
@@ -264,20 +266,98 @@ func registerShelfTools(server *mcp.Server, entities *service.EntityService) {
 	})
 }
 
-func submitShelf(ctx context.Context, entities *service.EntityService, in shelfSubmitInput) (*types.ShelfChangeset, error) {
-	if in.ChangesetID != "" {
+func submitShelf(ctx context.Context, entities *service.EntityService, libraries interfaces.LibraryService, in shelfSubmitInput, arguments json.RawMessage) (*types.ShelfChangeset, error) {
+	switch {
+	case in.ChangesetID != "":
 		if in.Revision < 1 || in.Operations != nil || in.Source != nil {
 			return nil, apperrors.NewBadRequestError("review requires revision and must not replace source or operations; use decisions instead")
 		}
-		return entities.ReviewShelfChangeset(ctx, in.LibraryID, in.ChangesetID, types.ShelfChangesetReview{Revision: in.Revision, Decisions: in.Decisions}, in.Confirmed)
-	}
-	if in.Revision != 0 {
+	case in.Revision != 0:
 		return nil, apperrors.NewBadRequestError("revision requires changeset_id")
-	}
-	if in.Source == nil || in.Source.Type != "agent" {
+	case in.Source == nil || in.Source.Type != "agent":
 		return nil, apperrors.NewBadRequestError("shelf_submit requires a named agent source")
 	}
+	if err := preserveShelfParserSettings(ctx, libraries, in, arguments); err != nil {
+		return nil, err
+	}
+	if in.ChangesetID != "" {
+		return entities.ReviewShelfChangeset(ctx, in.LibraryID, in.ChangesetID, types.ShelfChangesetReview{Revision: in.Revision, Decisions: in.Decisions}, in.Confirmed)
+	}
 	return entities.SubmitShelfChangeset(ctx, in.LibraryID, types.ShelfChangesetInput{Source: *in.Source, Operations: in.Operations, Confirmed: in.Confirmed, Decisions: in.Decisions})
+}
+
+type shelfOperationPresence struct {
+	Library *struct {
+		ShelfConfig *struct {
+			Parsers       json.RawMessage `json:"parsers"`
+			DefaultParser json.RawMessage `json:"default_parser"`
+			ParserRules   json.RawMessage `json:"parser_rules"`
+			MaxFileBytes  json.RawMessage `json:"max_file_bytes"`
+		} `json:"shelf_config"`
+	} `json:"library"`
+}
+
+func preserveShelfParserSettings(ctx context.Context, libraries interfaces.LibraryService, in shelfSubmitInput, arguments json.RawMessage) error {
+	if len(in.Operations) == 0 && len(in.Decisions) == 0 {
+		return nil
+	}
+	// The typed ShelfConfig cannot distinguish a missing key from an explicit
+	// zero value. Inspect the original arguments, before omitempty can erase it.
+	var fields struct {
+		Operations []shelfOperationPresence `json:"operations"`
+		Decisions  []struct {
+			Replacement shelfOperationPresence `json:"replacement"`
+		} `json:"decisions"`
+	}
+	if err := json.Unmarshal(arguments, &fields); err != nil {
+		return apperrors.NewBadRequestError(err.Error())
+	}
+
+	var current *types.Library
+	preserve := func(op *types.ShelfOperation, fields shelfOperationPresence) error {
+		if op == nil || op.Type != "configure_shelf" || op.Library == nil || op.Library.ShelfConfig == nil {
+			return nil
+		}
+		raw := fields.Library.ShelfConfig
+		keepParsers := raw.Parsers == nil && raw.DefaultParser == nil && raw.ParserRules == nil
+		keepFileLimit := raw.MaxFileBytes == nil
+		if !keepParsers && !keepFileLimit {
+			return nil
+		}
+		if current == nil {
+			if libraries == nil {
+				return apperrors.NewInternalServerError("library settings service is unavailable")
+			}
+			library, err := libraries.GetLibraryByID(ctx, in.LibraryID)
+			if err != nil {
+				return err
+			}
+			current = library
+		}
+		// Keep the caller's revision. The changeset service checks it again
+		// under the library lock before applying this configuration.
+		config := op.Library.ShelfConfig
+		if keepParsers {
+			config.Parsers = current.ShelfConfig.Parsers
+			config.DefaultParser = current.ShelfConfig.DefaultParser
+			config.ParserRules = current.ShelfConfig.ParserRules
+		}
+		if keepFileLimit {
+			config.MaxFileBytes = current.ShelfConfig.MaxFileBytes
+		}
+		return nil
+	}
+	for index := range in.Operations {
+		if err := preserve(&in.Operations[index], fields.Operations[index]); err != nil {
+			return err
+		}
+	}
+	for index, decision := range in.Decisions {
+		if err := preserve(decision.Replacement, fields.Decisions[index].Replacement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func shelfOperationSchema() map[string]any {
@@ -305,7 +385,7 @@ func shelfOperationSchema() map[string]any {
 			"version": integer("修改时的关系版本", 1, 0), "valid_from": text("RFC3339 生效时间"),
 		}, "subject_id", "object_id", "relation_type"),
 		"entry_id": text("明确关联的资料 ID"), "excluded": boolean("是否排除此关联"), "relation_type": text("资料关联类型"),
-		"library": shelfPayloadSchema("configure_shelf 的库设置 patch，与 HTTP 库设置相同；客户部件类型、区域、阶段等使用本库配置"), "library_updated_at": text("读取到的库更新时间，RFC3339"),
+		"library": shelfPayloadSchema("configure_shelf 的库设置 patch。先用 get_library 读取货架配置，提交 shelf_config 时完整带上区域、市场、阶段等业务字段，原样保留无需改动的值。省略 parsers、default_parser、parser_rules 会保留整组解析器设置，提供任一键则整组按提交值处理。省略 max_file_bytes 会保留当前文件大小上限。"), "library_updated_at": text("从 shelf_guide 读取到的库更新时间，RFC3339"),
 		"sale_statuses": map[string]any{"type": "array", "items": object(map[string]any{
 			"region": text("配置区域键"), "status": enum("状态，空白须提交方决定", "GA", "DEV", "Planning", "EOM", "待定", ""),
 			"planned_eom": boolean("计划退市"), "notes": text("备注"), "raw": text("原始写法"), "conditions": shelfConditionsSchema(),

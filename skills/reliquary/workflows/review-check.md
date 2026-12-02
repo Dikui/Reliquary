@@ -10,7 +10,7 @@ description: 读取已有资料自检运行，逐条核对问题与原文证据�
 1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_content_checks` 列出已有自检运行，可传 `page`，默认第 1 页，每页固定 20 条；返回 `items`、`total`。按用户指定的时间或运行选择，必要时翻页，不能把运行摘要当作全部问题。
 2. 用选定运行的 ID 调用 `get_content_check`，传 `id`。这是运行 ID，不是单条问题 ID。读取运行状态、时间窗口、错误和 `results`；每项含 `entry_id` 和 `findings`，问题含 `kind`、`description`、`evidence`。工具仅返回已有记录，不触发复检。若这两个工具未注册，说明服务不可用，不尝试启动自检。
 3. 对每条问题的各项 `evidence`，用其 `entry_id` 调用 `get_entry`。以 `location.start` 作为 Unicode `offset`，用 `length` 覆盖到 `location.end` 及必要上下文，单次最大 100000，按 `next_offset` 继续读取。核对 `quote` 确实在原文中，标题路径和段落能对应；位置过时、正文变化或证据缺失时标明无法核实，不编造精确位置。若有 `has_update=true`，改读 `latest_entry_id`，说明与运行时证据的差异。
-4. 按三类问题复核：`duplicate` 为疑似重复，必须列同库双方的重合证据；`conflict` 为疑似冲突，列双方对同一对象核心信息的矛盾，不因时间不同直接排除；`result_error` 为已有结果错误，比较证据中的 `current_result` 与原文，不把未提取的信息当成错误。需了解涉及库时用 `list_libraries` 读取说明，不改变库或资料。
+4. 按三类问题复核：`duplicate` 为疑似重复，必须列同库双方的重合证据；`conflict` 为疑似冲突，列双方对同一对象核心信息的矛盾，不因时间不同直接排除；`result_error` 为已有结果错误，比较证据中的 `current_result` 与原文，不把未提取的信息当成错误。用 `list_libraries` 确认涉及的库，需要核对该库的去重或来源依据规则时调用 `get_library`。
 5. 逐条区分“原文支持该问题”“原文不支持该问题”和“证据不足，无法核实”，保留来源未核实标记。AI产出不能作为事实依据；复核只判断已有问题与证据的对应关系，不宣称核实了外部事实。运行未完成或有错误时说明结果覆盖有限。
 
 ## 停止条件

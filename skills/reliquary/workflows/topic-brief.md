@@ -10,7 +10,7 @@ description: 围绕库内已有主题整理简报，核对新动态、来源标�
 1. 先遵守 MCP 握手中的使用规则；装有技能包时读取 [rules.md](../rules.md)。调用 `list_libraries`，按来源与可信度选库，明确主题、时间范围与简报用途。每个新问题重新检索。
 2. 对每个选定库调用 `list_topics`，传 `library_id`，从名称与说明确定主题 ID。同名主题按库区分；主题不明确时请用户选择，不自行创建主题。
 3. 调用 `search`，传 `query`、`libraries` 和本库的 `topic_ids`，按需传 `published_from`、`published_to`。发布时间缺失的资料会被时间筛选排除，说明这一限制。结果不足时可调整查询词，仍保留主题和库范围，并记录调整。
-4. 如需关注动态，先用 `list_follows` 确认主题已被关注，再调用 `follow_feed`，传 `libraries`、主题 ID 数组 `target_ids` 及可选 `since`；按 `next_cursor` 传 `cursor` 继续翻页。这里只读取已有关注，不自动关注。动态按进入动态时间排序，不等于发布时间；省略 `since` 使用各库网页上次查看时间，MCP 读取不会更新该时间。
+4. 如需核对所选库是否启用关注动态，调用 `get_library`。读取动态时先用 `list_follows` 确认主题已被关注，再调用 `follow_feed`，传 `libraries`、主题 ID 数组 `target_ids` 及可选 `since`；按 `next_cursor` 传 `cursor` 继续翻页。这里只读取已有关注，不自动关注。动态按进入动态时间排序，不等于发布时间；省略 `since` 使用各库网页上次查看时间，MCP 读取不会更新该时间。
 5. 对用于结论的资料调用 `get_entry`，以 `id` 和检索位置的 Unicode `start` 作为 `offset`，用 `length` 读取证据及上下文；默认长度 20000，最大 100000，按 `next_offset` 继续读取。标题路径和段落以原文为准。遇到 `has_update=true` 改读 `latest_entry_id`，重新定位证据。
 6. 区分事实依据、AI产出与未核实来源；`cannot_be_fact=true` 的内容单列，不作事实依据，`source_unverified=true` 在引用处标注。记录 `vector_unavailable` 和 `rerank_status`，向用户说明检索或排序降级。
 

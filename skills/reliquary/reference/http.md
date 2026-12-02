@@ -14,7 +14,8 @@ MCP 端点为 `/mcp`，使用同一 Bearer 头。MCP 调用还须检查 JSON-RPC
 
 | MCP 工具 | HTTP 方法与路径 | 参数与结果差异 |
 |---|---|---|
-| `list_libraries` | GET `/api/v1/libraries` | 无参数；HTTP `data` 是库数组，MCP 为 `libraries` 数组 |
+| `list_libraries` | GET `/api/v1/libraries` | 无参数；HTTP `data` 是完整库数组，MCP 的 `libraries` 数组只含选库用的摘要，内容类型只返回名称 |
+| `get_library` | GET `/api/v1/libraries/:id` | MCP 的 `library` 接受 ID 或英文目录名；HTTP 路径须用 ID，可先查库列表。HTTP `data` 为完整库对象，MCP 返回单库业务配置 |
 | `search` | POST `/api/v1/search` | JSON 参数同 MCP，必填 `query`、`libraries`；`data` 含 `results`、降级状态和缺发布时间排除数 |
 | `shelf_find` | GET `/api/v1/libraries/:id/shelf/find` | MCP 的 library_id 放路径；q、limit、offset 放查询串；返回 items、total、truncated，候选含类别 |
 | `shelf_get` | GET `/api/v1/libraries/:id/shelf/nodes/:node_id` | library_id、node_id 放路径；as_of 为 RFC3339，combination 为 URL 编码的部件类型到部件 JSON 对象；返回 entity、shelf、facts、as_of、recorded |
