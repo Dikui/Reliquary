@@ -59,6 +59,13 @@ scripts/test-install-local.py "to[k]en":"fixture-key"|return_value='synthetic-mo
 agents/pi/reliquary-upload.test.ts process\.env\.RELIQUARY_API_[K]EY = savedKey;|RELIQUARY_API_[K]EY = "synthetic-pi-key"|Bearer synthetic-pi-key
 ```
 
+以下规则豁免 MCP 去凭据测试中的合成解析器凭据：值固定为 synthetic-parser-secret 和指向 example.org 的 synthetic-url-secret，用于断言 MCP 输出中不出现解析器凭据。规则限定在两个测试文件，并匹配完整的赋值写法。
+
+```safe-push-allow
+internal/mcpserver/library_test.go ^[[:space:]]*Key: "external", Type: "http", Authori[z]ation: "synthetic-parser-secret",$|^[[:space:]]*URL: "https://example\.org/parse\?to[k]en=synthetic-url-secret",$
+internal/router/shelf_mcp_pg_test.go ^[[:space:]]*shelfMCPParser[S]ecret = "synthetic-parser-secret"$|^[[:space:]]*shelfMCPParserURL[[:space:]]+= "https://example\.org/parse\?to[k]en=synthetic-url-secret"$
+```
+
 以下规则仅匹配已核实的飞书测试桩、合成配置和随机确认口令生成代码。
 
 ```safe-push-allow
