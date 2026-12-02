@@ -47,10 +47,6 @@ RUN --mount=type=cache,target=/go/pkg/mod cp -r /go/pkg/mod/github.com/yanyiwu/ 
 # Final stage
 FROM debian:12.12-slim@sha256:d5d3f9c23164ea16f31852f95bd5959aad1c5e854332fe00f7b3a20fcc9f635c
 
-ARG VERSION_ARG
-ARG COMMIT_ID_ARG
-LABEL org.opencontainers.image.version=$VERSION_ARG
-LABEL org.opencontainers.image.revision=$COMMIT_ID_ARG
 LABEL org.reliquary.maintenance.version="1"
 
 WORKDIR /app
@@ -59,6 +55,9 @@ ARG APK_MIRROR_ARG
 
 # Create a non-root user first
 RUN useradd -m -s /bin/bash appuser
+
+# Retry transient fetch failures (e.g. a flaky build proxy) instead of failing the build
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
 
 # First, install ca-certificates without mirror to ensure HTTPS works
 RUN apt-get update && \
@@ -78,6 +77,13 @@ RUN if [ -n "$APK_MIRROR_ARG" ]; then \
 # Create data directories and set permissions
 RUN mkdir -p /data/files && \
     chown -R appuser:appuser /app /data/files
+
+# Declare per-build version args after the package layers so a new commit
+# does not invalidate the cached apt installs.
+ARG VERSION_ARG
+ARG COMMIT_ID_ARG
+LABEL org.opencontainers.image.version=$VERSION_ARG
+LABEL org.opencontainers.image.revision=$COMMIT_ID_ARG
 
 # Copy migrate tool from builder stage
 COPY --from=builder /go/bin/migrate /usr/local/bin/

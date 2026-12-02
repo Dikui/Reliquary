@@ -31,7 +31,7 @@ func TestMaintenanceWritePolicyCoversRegisteredMutationRoutes(t *testing.T) {
 	allowed := []string{
 		"POST /api/v1/ingest/check", "POST /api/v1/entries/batches/preview", "POST /api/v1/chunker/preview",
 		"POST /api/v1/search", "POST /api/v1/graph/search", "POST /api/v1/libraries/:id/hybrid-search",
-		"POST /api/v1/libraries/:id/shelf/query", "POST /api/v1/libraries/:id/shelf/export",
+		"POST /api/v1/libraries/:id/shelf/query", "POST /api/v1/libraries/:id/shelf/export", "POST /api/v1/showcase/query",
 		"POST /api/v1/libraries/:id/shelf/imports/inspect", "POST /api/v1/follows/feed",
 		"POST /api/v1/models", "PUT /api/v1/models/:id", "DELETE /api/v1/models/:id", "POST /api/v1/models/:id/debug",
 		"PUT /api/v1/models/:id/credentials", "DELETE /api/v1/models/:id/credentials/:field",
