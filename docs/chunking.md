@@ -18,10 +18,10 @@ Set per library via the editor's **Chunking** sidebar (or the
 
 | Strategy | When picked | What it does |
 |----------|-------------|--------------|
-| `auto` (recommended) | Default for new Libraries | Profiles the document and picks the strongest tier from the chain below. |
-| `heading` | Markdown-style structure | Splits at `#` / `##` / `###` boundaries. Each chunk gets a breadcrumb context header (`# Top > ## Section`) prepended at embedding time. |
+| `auto` | Opt-in | Profiles the document and picks the strongest tier from the chain below. |
+| `heading` | Markdown-style structure | Splits at `#` / `##` / `###` boundaries. Each chunk gets a breadcrumb context header (`# Top > ## Section`) stored in `context_header`. The header is indexed for full-text (BM25) search and prepended to returned snippets; it is not part of the embedding input, which is the entry prefix line plus the chunk body. |
 | `heuristic` | PDF-style structure | Splits at form-feeds (page breaks), numbered sections, multilingual chapter markers (DE / EN / ZH), all-caps titles, and visual separators. |
-| `legacy` (= `recursive`) | Anything else, or as fallback | Pure recursive separator-based splitter — newest version with priority recursion and overlap-cap fixes. |
+| `legacy` (= `recursive`) | Default: libraries whose config has no `strategy` (including new ones) use it; also the fallback for every other tier | Pure recursive separator-based splitter — newest version with priority recursion and overlap-cap fixes. It does not set a context header. |
 
 A document profiler runs first and counts structural signals (Markdown
 headings, form-feeds, chapter markers per language, all-caps lines,
@@ -82,8 +82,11 @@ chunks always fit even for CJK content (which is denser per character).
 | PDF reports with page breaks | `auto` (picks heuristic) | 800–1200 | 100–150 | on |
 | Long-form narrative (books, articles) | `auto` (picks recursive) | 1000–2000 | 150–200 | on |
 | Code documentation | `legacy` | 800 | 100 | optional |
+| Product specs converted from PDF (table-heavy Markdown) | `legacy` | 512 | 50 | off |
 | Mixed-language corpus | `auto`, languages = empty | 512 | 80 | on |
 | Tabular reports / CSV-derived | `legacy` | 400 | 0 | off |
+
+For converted product specifications, keep `legacy`. In a 2026-11-30 evaluation on 35 customer specs, `heading` produced near-empty chunks (page markers, `## Contents`) whose vectors crowded out answers (top-3 hits fell from 25/27 to 18/27), and adding the heading path to the embedding input lowered global top-1 hits (15 → 11).
 
 ## Debugging in the UI
 
