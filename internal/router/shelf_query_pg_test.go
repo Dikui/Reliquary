@@ -252,6 +252,9 @@ func TestShelfQueryCertificationStatusFiltersBeforePagination(t *testing.T) {
 	require.Len(t, result.Items[0].Facts, 1)
 	fact := result.Items[0].Facts[0]
 	require.Equal(t, "certification", fact.Field)
+	require.Equal(t, shelfNode(saved, "delayed"), fact.EntityID, "summary retains shared certification identity for deduplication")
+	require.Equal(t, "web", fact.Evidence.Source.Type)
+	require.Empty(t, fact.Evidence.SnapshotID)
 	require.Equal(t, "delayed", fact.Value.(map[string]any)["status"])
 	require.Equal(t, "Synthetic Standard", fact.Value.(map[string]any)["standard_name"])
 	require.Equal(t, notes, fact.Value.(map[string]any)["notes"])

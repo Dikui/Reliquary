@@ -84,7 +84,7 @@ func TestShelfGuidePendingReferencesUseIdentityFields(t *testing.T) {
 	}}, http.StatusCreated, nil)
 	client := f.connect(t, "2025-11-25")
 	var result guideGapResult
-	mcpCall(t, client, "shelf_guide", map[string]any{"library_id": l.ID, "node_id": part}, &result)
+	mcpCall(t, client, "shelf_guide", map[string]any{"library_id": l.ID, "scope": "full", "node_id": part}, &result)
 	require.Zero(t, result.Gaps.PendingChangesets.Total)
 }
 

@@ -150,12 +150,14 @@ func registerShelfQueryTool(server *mcp.Server, query func(context.Context, stri
 	addTool(server, "shelf_query", mcp.ToolAnnotations{ReadOnlyHint: true}, "结构化筛选或按部件、认证标准反查型号，所有筛选须由同一可行组合满足。返回 items、分页前型号数 total、truncated、as_of、detail。"+
 		"带 certification 条件时另返回 certification_total，按认证实体 ID 去重统计分页前命中全部筛选的认证，共用认证只计一次。只问数量时传 limit=1，型号数读 total，认证条数读 certification_total。"+
 		"matching_conditions 外层为或，内层为且。truncated=true 表示本次未覆盖全部结果，非首页也为 true；offset 加本页条数小于 total 时才有下一页。"+
-		"默认 detail=summary，每项只含 entity（含 description，不含 attributes）、current_stage、本次筛选命中的 facts 及 matching_conditions、partial_options。逐条列出认证时按 total 翻页，读取 field=certification 的事实，按 entity_id 去重，使用 value.standard_name 和 origin_label。要完整详情对选中型号用 shelf_get。"+
+		"参数字段键和产品线 ID 用 shelf_guide 的 scope=query 读取。"+
+		"默认 detail=summary，每项返回 entity（id、canonical_name、kind、kind_label、description，非空 code，存在与 canonical_name 不同的别名才返回 aliases）、current_stage、recorded、partial_options、matching_conditions 和本次筛选命中的 facts。matching_conditions 的条件组全为空时省略。"+
+		"每条事实返回 field、value、conditions、partial_options、origin、origin_label 和 evidence.source；非空时返回 relation_id、region_name，entity_id 仅在非空且不同于型号 ID 时返回。逐条列出认证时按 total 翻页，读取 field=certification 的事实，按 entity_id 去重，使用 value.standard_name 和 origin_label。需要来源日志、快照、生效或记录时间、修订号时，对选中型号用 shelf_get。"+
 		"目标模糊需要追问时传 facets=true 与 limit=1，按全部命中型号返回区域状态、部件、参数范围和认证的型号数，用作追问选项；计数不保证与其他条件在同一组合下成立，用户选定后重新筛选并以 total 为准。可选字符串去首尾空白后为空等同省略，全空筛选项忽略。"+shelfExpertNotice+externalContentNotice,
 		object(map[string]any{
 			"library_id": text("已开启货架的库 ID，必填"), "ancestor_id": text("产品线、平台或产品名称 ID，限定其下属型号"),
 			"sale_statuses": map[string]any{"type": "array", "description": "区域状态筛选，各项取交集；每项至少给 region、status、planned_eom、no_record 之一", "items": object(map[string]any{
-				"region":      text("区域键，取 get_library 返回的货架配置 regions[].key（如 jp），不是显示名；省略表示任一区域"),
+				"region":      text("区域键，取 shelf_guide 的 scope=query 返回的 values.regions[].key（如 jp）；省略表示任一区域"),
 				"status":      text("状态：GA、DEV、Planning、EOM、待定；省略或空表示任一状态"),
 				"planned_eom": boolean("true 只查标记计划退市的状态，false 排除计划退市"),
 				"no_record":   boolean("true 查该区域没有状态记录的型号，省略 region 时查所有区域都没有记录的型号；不能与 status、planned_eom 同用，无记录不等于待定"),
@@ -180,8 +182,113 @@ func registerShelfQueryTool(server *mcp.Server, query func(context.Context, stri
 			if err != nil {
 				return nil, err
 			}
-			return query(ctx, in.LibraryID, request)
+			result, err := query(ctx, in.LibraryID, request)
+			if err != nil {
+				return nil, err
+			}
+			if result.Detail == types.ShelfQueryDetailSummary {
+				return projectShelfQuerySummary(result), nil
+			}
+			return result, nil
 		})
+}
+
+type shelfQuerySummaryEntity struct {
+	ID            string   `json:"id"`
+	CanonicalName string   `json:"canonical_name"`
+	Kind          string   `json:"kind"`
+	KindLabel     string   `json:"kind_label"`
+	Description   string   `json:"description"`
+	Code          string   `json:"code,omitempty"`
+	Aliases       []string `json:"aliases,omitempty"`
+}
+
+type shelfQuerySummaryEvidence struct {
+	Source types.OperationSource `json:"source"`
+}
+
+type shelfQuerySummaryFact struct {
+	Field          string                    `json:"field"`
+	Value          any                       `json:"value"`
+	Conditions     []types.ShelfCondition    `json:"conditions"`
+	PartialOptions bool                      `json:"partial_options"`
+	Origin         string                    `json:"origin"`
+	OriginLabel    string                    `json:"origin_label"`
+	EntityID       string                    `json:"entity_id,omitempty"`
+	RelationID     string                    `json:"relation_id,omitempty"`
+	RegionName     string                    `json:"region_name,omitempty"`
+	Evidence       shelfQuerySummaryEvidence `json:"evidence"`
+}
+
+type shelfQuerySummaryItem struct {
+	Entity             shelfQuerySummaryEntity  `json:"entity"`
+	CurrentStage       string                   `json:"current_stage"`
+	Recorded           bool                     `json:"recorded"`
+	PartialOptions     bool                     `json:"partial_options"`
+	MatchingConditions [][]types.ShelfCondition `json:"matching_conditions,omitempty"`
+	Facts              []shelfQuerySummaryFact  `json:"facts"`
+}
+
+type shelfQuerySummaryResult struct {
+	*types.ShelfQueryResult
+	Items []shelfQuerySummaryItem `json:"items"`
+}
+
+func projectShelfQuerySummary(result *types.ShelfQueryResult) shelfQuerySummaryResult {
+	summary := shelfQuerySummaryResult{
+		ShelfQueryResult: result,
+		Items:            make([]shelfQuerySummaryItem, 0, len(result.Items)),
+	}
+	for _, item := range result.Items {
+		entity := item.Entity
+		row := shelfQuerySummaryItem{
+			Entity: shelfQuerySummaryEntity{
+				ID: entity.ID, CanonicalName: entity.CanonicalName, Kind: entity.Kind,
+				KindLabel: entity.KindLabel, Description: entity.Description, Code: entity.Code,
+			},
+			CurrentStage: item.CurrentStage, Recorded: item.Recorded, PartialOptions: item.PartialOptions,
+			Facts: make([]shelfQuerySummaryFact, 0, len(item.Facts)),
+		}
+		if slices.ContainsFunc(entity.Aliases, func(alias string) bool { return alias != entity.CanonicalName }) {
+			row.Entity.Aliases = entity.Aliases
+		}
+		if slices.ContainsFunc(item.MatchingConditions, func(group []types.ShelfCondition) bool { return len(group) > 0 }) {
+			row.MatchingConditions = item.MatchingConditions
+		}
+		for _, fact := range item.Facts {
+			entityID := fact.EntityID
+			if entityID == entity.ID {
+				entityID = ""
+			}
+			row.Facts = append(row.Facts, shelfQuerySummaryFact{
+				Field: fact.Field, Value: fact.Value, Conditions: fact.Conditions, PartialOptions: fact.PartialOptions,
+				Origin: fact.Origin, OriginLabel: fact.OriginLabel, EntityID: entityID, RelationID: fact.RelationID, RegionName: fact.RegionName,
+				Evidence: shelfQuerySummaryEvidence{Source: fact.Evidence.Source},
+			})
+		}
+		summary.Items = append(summary.Items, row)
+	}
+	return summary
+}
+
+func projectShelfGuideQuery(guide *service.ShelfGuide) map[string]any {
+	type productLine struct {
+		ID            string `json:"id"`
+		CanonicalName string `json:"canonical_name"`
+	}
+	values := guide.Values
+	lines := make([]productLine, 0, len(values.ProductLines))
+	for _, line := range values.ProductLines {
+		lines = append(lines, productLine{ID: line.ID, CanonicalName: line.CanonicalName})
+	}
+	return map[string]any{
+		"library_id": guide.LibraryID, "library_updated_at": guide.LibraryUpdatedAt, "as_of": guide.AsOf,
+		"values": map[string]any{
+			"kinds": values.Kinds, "fields": values.Fields, "product_lines": lines, "regions": values.Regions,
+			"markets": values.Markets, "stages": values.Stages, "module_types": values.ModuleTypes,
+			"standards": values.Standards, "sale_statuses": values.SaleStatuses,
+		},
+	}
 }
 
 func registerShelfTools(server *mcp.Server, entities *service.EntityService, libraries interfaces.LibraryService) {
@@ -192,14 +299,29 @@ func registerShelfTools(server *mcp.Server, entities *service.EntityService, lib
 	if err != nil {
 		panic(err)
 	}
-	addTool(server, "shelf_guide", mcp.ToolAnnotations{ReadOnlyHint: true}, "补充货架前读取本库补充规范，返回 rules、实时可用值 values、max_file_bytes 和已保存 import_plans。不传 node_id 时另含与方案校验同源的 import_fields；传 node_id 附节点缺口。"+shelfExpertNotice+externalContentNotice,
-		object(map[string]any{"library_id": text("已开启货架的库 ID，必填"), "node_id": text("可选产品线、平台、产品名称、型号或部件 ID，省略或空时读取库级规范")}, "library_id"), func(ctx context.Context, in struct {
-			LibraryID string `json:"library_id"`
-			NodeID    string `json:"node_id,omitempty"`
+	addTool(server, "shelf_guide", mcp.ToolAnnotations{ReadOnlyHint: true}, "只查询、筛选时传 scope=query，读取字段键、产品线 ID 及其他筛选用值。补充或维护货架前读全量（省略 scope 或传 scope=full），返回 rules、实时可用值 values、max_file_bytes 和已保存 import_plans。不传 node_id 时另含与方案校验同源的 import_fields；传 node_id 附节点缺口。"+shelfExpertNotice+externalContentNotice,
+		object(map[string]any{
+			"library_id": text("已开启货架的库 ID，必填"),
+			"node_id":    text("可选产品线、平台、产品名称、型号或部件 ID，省略或空时读取库级规范"),
+			"scope":      enum("省略或 full 返回全量指南；query 只返回查询用值，不能与 node_id 同用", "full", "query"),
+		}, "library_id"), func(ctx context.Context, in struct {
+			LibraryID string  `json:"library_id"`
+			NodeID    *string `json:"node_id,omitempty"`
+			Scope     string  `json:"scope,omitempty"`
 		}) (any, error) {
-			guide, err := entities.ShelfGuide(ctx, in.LibraryID, strings.TrimSpace(in.NodeID))
+			var nodeID string
+			if in.NodeID != nil {
+				nodeID = strings.TrimSpace(*in.NodeID)
+			}
+			if in.Scope == "query" && nodeID != "" {
+				return nil, apperrors.NewBadRequestError("scope=query cannot be combined with node_id")
+			}
+			guide, err := entities.ShelfGuide(ctx, in.LibraryID, nodeID)
 			if err != nil {
 				return nil, err
+			}
+			if in.Scope == "query" {
+				return projectShelfGuideQuery(guide), nil
 			}
 			return struct {
 				*service.ShelfGuide

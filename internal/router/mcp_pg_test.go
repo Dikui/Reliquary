@@ -546,6 +546,26 @@ func TestMCPInitializeListAndCallAllTools(t *testing.T) {
 		if tool.Name == "search" || tool.Name == "follow_feed" {
 			require.NotContains(t, tool.Description, "incomplete=true")
 		}
+		switch tool.Name {
+		case "shelf_query":
+			for _, term := range []string{"scope=query", "matching_conditions 的条件组全为空时省略", "evidence.source", "shelf_get"} {
+				require.Contains(t, tool.Description, term)
+			}
+		case "shelf_guide":
+			require.Contains(t, tool.Description, "scope=query")
+			require.Contains(t, tool.Description, "scope=full")
+			schema, err := json.Marshal(tool.InputSchema)
+			require.NoError(t, err)
+			var input struct {
+				Properties map[string]struct {
+					Enum []string `json:"enum"`
+				} `json:"properties"`
+				Required []string `json:"required"`
+			}
+			require.NoError(t, json.Unmarshal(schema, &input))
+			require.ElementsMatch(t, []string{"full", "query"}, input.Properties["scope"].Enum)
+			require.Equal(t, []string{"library_id"}, input.Required)
+		}
 		// Retired terms (CONTEXT.md) mislead agents choosing tools and arguments.
 		definition, err := json.Marshal(tool)
 		require.NoError(t, err)

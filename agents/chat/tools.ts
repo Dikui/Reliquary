@@ -219,7 +219,9 @@ export class QueryTools {
           throw new QueryError('library_scope', '图谱响应超出管理员配置的目标库');
         }
       }
-      const projected = this.projector.project(name, raw);
+      // Summary query entities omit library_id. The request target supplies the field definitions.
+      const queryLibrary = name === 'shelf_query' && typeof args.library_id === 'string' ? args.library_id : undefined;
+      const projected = this.projector.project(name, raw, queryLibrary);
       if (Buffer.byteLength(JSON.stringify(projected)) > 128 * 1024) {
         throw new QueryError('result_too_large', '结果过大，请缩小范围、分页或分段读取');
       }

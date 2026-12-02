@@ -20,6 +20,13 @@ const library = { ...librarySummary, content_types: [{ name: '规格书', enable
   shelf_config: { regions: [{ key: 'eu', name: '欧洲' }] } };
 const entity = { id: 'model', library_id: 'library', canonical_name: '演示型号', kind: 'model',
   attributes: { energy: [{ value: { min: 40, max: 50 }, conditions: [{ module_type: 'battery', part_ids: ['part'] }] }], authorization: 'hidden', unknown: { password: 'hidden' } } };
+const shelfSummary = { detail: 'summary', total: 1, truncated: false, as_of: '2026-11-15T00:00:00Z', items: [{
+  entity: { id: 'model', canonical_name: '演示型号', kind: 'model', kind_label: '产品型号', description: '' },
+  current_stage: '', recorded: true, partial_options: false, facts: [{
+    field: 'energy', value: 42, conditions: [], origin: 'self', origin_label: '自身', partial_options: false,
+    evidence: { source: { type: 'agent', agent_name: 'Synthetic specialist' } },
+  }],
+}] };
 const schemas: Record<string, object> = {
   get_library: { library: { type: 'string' } },
   search: { query: { type: 'string' }, libraries: { type: 'array', items: { type: 'string' } } },
@@ -27,7 +34,8 @@ const schemas: Record<string, object> = {
   list_entities: { library_id: { type: 'string' } }, graph_search: { libraries: { type: 'array', items: { type: 'string' } } },
   shelf_find: { library_id: { type: 'string' }, q: { type: 'string' } },
   shelf_get: { library_id: { type: 'string' }, node_id: { type: 'string' } },
-  shelf_query: { library_id: { type: 'string' } }, shelf_guide: { library_id: { type: 'string' } },
+  shelf_query: { library_id: { type: 'string' } },
+  shelf_guide: { library_id: { type: 'string' }, scope: { type: 'string', enum: ['full', 'query'] } },
   list_topics: { library_id: { type: 'string' } },
 };
 
@@ -42,7 +50,7 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
     if (message.method === 'initialize') result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' }, instructions: '只依据资料回答' };
     if (message.method === 'tools/list') result = { tools: [...TOOL_NAMES, ...extraTools, 'unrelated_tool'].map(name => ({ name,
       annotations: { readOnlyHint: true },
-      inputSchema: { type: 'object', properties: schemas[name] ?? {}, required: Object.keys(schemas[name] ?? {}) } })) };
+      inputSchema: { type: 'object', properties: schemas[name] ?? {}, required: Object.keys(schemas[name] ?? {}).filter(key => key !== 'scope') } })) };
     if (message.method === 'tools/call') {
       const params = message.params as { name: string; arguments: Record<string, unknown> };
       calls.push(params.name);
@@ -68,6 +76,10 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
             conditions: [{ module_type: 'battery', part_ids: ['part'] }], origin: 'component',
             evidence: { snapshot_id: 'snapshot', effective_at: '2026-01-01', recorded_at: '2026-02-01', source: { worksheet: '型号', cells: ['A2'], authorization: 'hidden' } } },
         ] };
+        if (params.name === 'shelf_guide') data = { library_id: params.arguments.library_id, values: { product_lines: [
+          { id: 'line', canonical_name: '演示产品线' },
+        ] }, ...(params.arguments.scope === 'query' ? {} : { rules: '补充规范' }) };
+        if (params.name === 'shelf_query') data = shelfSummary;
         result = { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
         if (params.arguments.id === 'error') result = { isError: true, content: [{ type: 'text', text: 'Authorization: synthetic-library-secret' }], structuredContent: { password: 'raw-error' } };
       }
@@ -106,6 +118,13 @@ test('查询工具校验范围并过滤文本、结构化和错误输出', async
     assert.deepEqual((results[2] as any).data.entity.attributes.energy, entity.attributes.energy);
     assert.equal(results[3].ok, false);
     assert.deepEqual(await tools.call('get_library', { library: ' demo ' }), { ok: true, data: library, warnings: [] });
+    assert.deepEqual(await tools.call('shelf_guide', { library_id: 'library', scope: 'query' }), {
+      ok: true, data: { library_id: 'library', values: { product_lines: [{ id: 'line', canonical_name: '演示产品线' }] } }, warnings: [],
+    });
+    assert.match(JSON.stringify(await tools.call('shelf_guide', { library_id: 'library' })), /补充规范/);
+    assert.deepEqual(await tools.call('shelf_query', { library_id: 'library' }), {
+      ok: true, data: shelfSummary, warnings: [],
+    });
     assert.doesNotMatch(JSON.stringify(await tools.call('list_follows', {})), /越界主题/);
     assert.match(JSON.stringify(await tools.call('list_topics', { library_id: 'library' })), /主题/);
     assert.match(JSON.stringify(await tools.call('follow_feed', {})), /next_cursor/);

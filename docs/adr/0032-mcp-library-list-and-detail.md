@@ -27,3 +27,9 @@ MCP 的 `configure_shelf`（含变更集的 replacement）在提交 `shelf_confi
 技能包按 [ADR 0026](0026-agent-skill-single-source.md) 提供统一规则。聊天 Agent 启动时从列表建立 ID 和目录映射，再按已配置的库读取详情以投影参数。聊天状态迁移仍只校验 ID 和目录，本地 Pi 的连接检查仍只要求列表调用成功。核对了 `skills/reliquary/`、`agents/chat/`、`agents/showcase/` 与 `scripts/agent-local.py` 的调用，展示代理没有直接解析库字段。
 
 测试经 MCP 调用验证列表字段和 35 库文本不超过 10,000 字符，验证详情的两种选库方式、找不到库的错误及两个工具的文本和结构化结果均不含凭据。工具名沿用 ADR 0026 的一致性检查。
+
+## 货架查询输出
+
+批量选型时，型号元数据与逐条事实的审计字段会占用上下文。默认 `shelf_query` 在 MCP 输出层投影 summary，保留型号身份、描述、当前阶段、匹配条件及命中事实，业务时间只取顶层 `as_of`。`evidence` 只保留原样的 `source`，日志、快照、时间及修订号可对选中型号用 `shelf_get` 读取。认证事实继续提供认证实体 ID 以便去重。投影仍经过 MCP 通用的字段处理与凭据裁剪，`detail=full` 沿用完整响应。共享服务与 HTTP 响应继续使用原字段。
+
+`shelf_guide` 增加 `scope=query`，提供筛选所需的字段、产品线及配置值，省去补充规范、导入和资料要求相关的数据。省略 `scope` 或使用 `scope=full` 可继续读取维护所需的全量指南，附上 `node_id` 可读取节点缺口。查询范围必须省略 `node_id`。
